@@ -96,6 +96,9 @@ class Infer {
   virtual DType dtype(int ibinding) = 0;
   virtual bool has_dynamic_dim() = 0;
   virtual void print() = 0;
+  virtual void set_cuda_graph(bool enable) { (void)enable; }
+  virtual bool cuda_graph_enabled() const { return false; }
+  virtual int cuda_graph_cache_size() const { return 0; }
 };
 
 std::shared_ptr<Infer> load(const std::string &file);

@@ -334,11 +334,156 @@ class __native_engine_context {
 
 class InferImpl : public Infer {
  public:
+  struct GraphCacheEntry {
+    std::vector<int> input_dims;
+    std::vector<void *> bindings;
+    cudaGraphExec_t exec = nullptr;
+  };
+  static constexpr size_t kMaxCachedGraphs = 8;
+
   shared_ptr<__native_engine_context> context_;
   unordered_map<string, int> binding_name_to_index_;
   vector<string> tensor_names_;
 
-  virtual ~InferImpl() = default;
+  bool use_cuda_graph_ = false;
+  bool graph_unsupported_ = false;
+  cudaStream_t capture_stream_ = nullptr;
+  std::vector<GraphCacheEntry> graph_cache_;
+  std::vector<int> primed_dims_;
+  std::vector<void *> primed_bindings_;
+  bool has_primed_ = false;
+
+  virtual ~InferImpl() {
+    clear_cuda_graphs();
+    if (capture_stream_ != nullptr) {
+      cudaStreamDestroy(capture_stream_);
+      capture_stream_ = nullptr;
+    }
+    context_.reset();
+  }
+
+  void clear_cuda_graphs() {
+    for (size_t i = 0; i < graph_cache_.size(); ++i) {
+      if (graph_cache_[i].exec != nullptr) {
+        cudaGraphExecDestroy(graph_cache_[i].exec);
+        graph_cache_[i].exec = nullptr;
+      }
+    }
+    graph_cache_.clear();
+    primed_dims_.clear();
+    primed_bindings_.clear();
+    has_primed_ = false;
+  }
+
+  virtual void set_cuda_graph(bool enable) override {
+    if (use_cuda_graph_ == enable) return;
+    use_cuda_graph_ = enable;
+    clear_cuda_graphs();
+    graph_unsupported_ = false;
+  }
+
+  virtual bool cuda_graph_enabled() const override {
+    return use_cuda_graph_ && !graph_unsupported_;
+  }
+
+  virtual int cuda_graph_cache_size() const override {
+    return static_cast<int>(graph_cache_.size());
+  }
+
+  std::vector<int> collect_input_dims() const {
+    std::vector<int> key;
+    for (int i = 0; i < static_cast<int>(tensor_names_.size()); ++i) {
+#if NV_TENSORRT_MAJOR >= 10
+      bool inp = context_->engine_->getTensorIOMode(tensor_name(i)) == TensorIOMode::kINPUT;
+#else
+      bool inp = context_->engine_->bindingIsInput(i);
+#endif
+      if (!inp) continue;
+      Dims d = context_dims(i);
+      key.push_back(d.nbDims);
+      for (int j = 0; j < d.nbDims; ++j) key.push_back(static_cast<int>(d.d[j]));
+    }
+    return key;
+  }
+
+  bool enqueue_direct(const std::vector<void *> &bindings, cudaStream_t stream,
+                      void *input_consum_event) {
+#if NV_TENSORRT_MAJOR >= 10
+    auto execution_context = this->context_->context_;
+    for (size_t i = 0; i < bindings.size(); ++i) {
+      if (!execution_context->setTensorAddress(tensor_names_[i].c_str(), bindings[i])) {
+        INFO("Failed to set address for TensorRT tensor: %s", tensor_names_[i].c_str());
+        return false;
+      }
+    }
+
+    cudaEvent_t input_event = nullptr;
+    if (input_consum_event != nullptr)
+      input_event = *static_cast<cudaEvent_t *>(input_consum_event);
+    if (!execution_context->setInputConsumedEvent(input_event)) {
+      INFO("Failed to set the TensorRT input-consumed event.");
+      return false;
+    }
+    return execution_context->enqueueV3(stream);
+#else
+    return this->context_->context_->enqueueV2(bindings.data(), stream,
+                                               static_cast<cudaEvent_t *>(input_consum_event));
+#endif
+  }
+
+  cudaGraphExec_t capture_graph_exec(const std::vector<void *> &bindings) {
+#if NV_TENSORRT_MAJOR >= 10
+    auto execution_context = this->context_->context_;
+    for (size_t i = 0; i < bindings.size(); ++i) {
+      if (!execution_context->setTensorAddress(tensor_names_[i].c_str(), bindings[i])) {
+        INFO("CUDA Graph capture: setTensorAddress failed for %s", tensor_names_[i].c_str());
+        return nullptr;
+      }
+    }
+    if (!execution_context->setInputConsumedEvent(nullptr)) {
+      INFO("CUDA Graph capture: setInputConsumedEvent(nullptr) failed.");
+      return nullptr;
+    }
+#endif
+
+    cudaError_t err = cudaStreamBeginCapture(capture_stream_, cudaStreamCaptureModeThreadLocal);
+    if (err != cudaSuccess) {
+      INFO("CUDA Graph BeginCapture failed: %s", cudaGetErrorString(err));
+      cudaGetLastError();
+      return nullptr;
+    }
+
+#if NV_TENSORRT_MAJOR >= 10
+    bool enq_ok = execution_context->enqueueV3(capture_stream_);
+#else
+    bool enq_ok = this->context_->context_->enqueueV2(bindings.data(), capture_stream_, nullptr);
+#endif
+
+    cudaGraph_t graph = nullptr;
+    cudaError_t end_err = cudaStreamEndCapture(capture_stream_, &graph);
+    if (!enq_ok || end_err != cudaSuccess || graph == nullptr) {
+      INFO("CUDA Graph EndCapture failed (enq_ok=%d, err=%s); disabling CUDA Graph for this engine.",
+           enq_ok ? 1 : 0, cudaGetErrorString(end_err));
+      if (graph != nullptr) cudaGraphDestroy(graph);
+      cudaGetLastError();
+      return nullptr;
+    }
+
+    cudaGraphExec_t exec = nullptr;
+#if CUDART_VERSION >= 12000
+    cudaError_t inst_err = cudaGraphInstantiate(&exec, graph, 0);
+#else
+    cudaError_t inst_err = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+#endif
+    cudaGraphDestroy(graph);
+    if (inst_err != cudaSuccess || exec == nullptr) {
+      INFO("CUDA Graph Instantiate failed (%s); disabling CUDA Graph for this engine.",
+           cudaGetErrorString(inst_err));
+      cudaGetLastError();
+      return nullptr;
+    }
+    return exec;
+  }
 
   bool construct(const void *data, size_t size) {
     context_ = make_shared<__native_engine_context>();
@@ -419,27 +564,69 @@ class InferImpl : public Infer {
       return false;
     }
 
-#if NV_TENSORRT_MAJOR >= 10
-    auto execution_context = this->context_->context_;
-    for (size_t i = 0; i < bindings.size(); ++i) {
-      if (!execution_context->setTensorAddress(tensor_names_[i].c_str(), bindings[i])) {
-        INFO("Failed to set address for TensorRT tensor: %s", tensor_names_[i].c_str());
-        return false;
+    cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
+    if (!use_cuda_graph_ || graph_unsupported_ || input_consum_event != nullptr) {
+      return enqueue_direct(bindings, cuda_stream, input_consum_event);
+    }
+
+    std::vector<int> cur_dims = collect_input_dims();
+
+    // 1. Fast path: replay cached CUDA Graph for matching (input_dims, bindings)
+    for (size_t i = 0; i < graph_cache_.size(); ++i) {
+      if (graph_cache_[i].input_dims == cur_dims && graph_cache_[i].bindings == bindings) {
+        cudaError_t launch_err = cudaGraphLaunch(graph_cache_[i].exec, cuda_stream);
+        if (launch_err == cudaSuccess) return true;
+        INFO("CUDA Graph launch failed (%s); falling back to normal enqueue.",
+             cudaGetErrorString(launch_err));
+        clear_cuda_graphs();
+        graph_unsupported_ = true;
+        return enqueue_direct(bindings, cuda_stream, input_consum_event);
       }
     }
 
-    cudaEvent_t input_event = nullptr;
-    if (input_consum_event != nullptr)
-      input_event = *static_cast<cudaEvent_t *>(input_consum_event);
-    if (!execution_context->setInputConsumedEvent(input_event)) {
-      INFO("Failed to set the TensorRT input-consumed event.");
-      return false;
+    // 2. First invocation for this (input_dims, bindings): prime TensorRT context once
+    if (!has_primed_ || primed_dims_ != cur_dims || primed_bindings_ != bindings) {
+      primed_dims_ = cur_dims;
+      primed_bindings_ = bindings;
+      has_primed_ = true;
+      return enqueue_direct(bindings, cuda_stream, input_consum_event);
     }
-    return execution_context->enqueueV3(static_cast<cudaStream_t>(stream));
-#else
-    return this->context_->context_->enqueueV2(bindings.data(), static_cast<cudaStream_t>(stream),
-                                               static_cast<cudaEvent_t *>(input_consum_event));
-#endif
+
+    // 3. Second invocation: ensure prior work on caller stream is complete, capture on private stream
+    if (cudaStreamSynchronize(cuda_stream) != cudaSuccess) {
+      graph_unsupported_ = true;
+      cudaGetLastError();
+      return enqueue_direct(bindings, cuda_stream, input_consum_event);
+    }
+    if (capture_stream_ == nullptr) {
+      if (cudaStreamCreateWithFlags(&capture_stream_, cudaStreamNonBlocking) != cudaSuccess) {
+        graph_unsupported_ = true;
+        cudaGetLastError();
+        return enqueue_direct(bindings, cuda_stream, input_consum_event);
+      }
+    }
+
+    cudaGraphExec_t exec = capture_graph_exec(bindings);
+    if (exec == nullptr) {
+      graph_unsupported_ = true;
+      return enqueue_direct(bindings, cuda_stream, input_consum_event);
+    }
+
+    if (graph_cache_.size() >= kMaxCachedGraphs) {
+      cudaGraphExecDestroy(graph_cache_[0].exec);
+      graph_cache_.erase(graph_cache_.begin());
+    }
+    graph_cache_.push_back({cur_dims, bindings, exec});
+    has_primed_ = false;
+
+    cudaError_t launch_err = cudaGraphLaunch(exec, cuda_stream);
+    if (launch_err == cudaSuccess) return true;
+
+    INFO("CUDA Graph launch failed after capture (%s); falling back to normal enqueue.",
+         cudaGetErrorString(launch_err));
+    clear_cuda_graphs();
+    graph_unsupported_ = true;
+    return enqueue_direct(bindings, cuda_stream, input_consum_event);
   }
 
   virtual std::vector<int> run_dims(const std::string &name) override {
