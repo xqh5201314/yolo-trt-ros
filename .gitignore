@@ -1,0 +1,11 @@
+build/
+devel/
+*.o
+*.so
+*.a
+*.engine
+*.onnx
+*.pt
+*.bag
+.vscode/
+.idea/
