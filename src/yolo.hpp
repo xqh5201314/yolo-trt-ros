@@ -4,7 +4,6 @@
 #include <cstdint>
 #include <memory>
 #include <string>
-#include <tuple>
 #include <vector>
 
 namespace yolo {
@@ -184,52 +183,6 @@ bool parse_task_type(const std::string &str, TaskType &out);
 bool parse_head_type(const std::string &str, HeadType &out);
 bool parse_output_layout(const std::string &str, OutputLayout &out);
 bool parse_obb_e2e_layout(const std::string &str, ObbE2ELayout &out);
-
-// ============================================================================
-// Backward-Compatible Legacy Detection-Only API
-// ============================================================================
-
-enum class Type : int {
-  V5 = 0,
-  X = 1,
-  V3 = 2,
-  V8 = 5,
-  V10 = 7,
-  V11 = 8,
-  V12 = 9,
-  V13 = 10,
-  V26 = 11,
-};
-
-struct Box {
-  float left, top, right, bottom, confidence;
-  int class_label;
-  Box() = default;
-  Box(float left, float top, float right, float bottom, float confidence, int class_label)
-      : left(left),
-        top(top),
-        right(right),
-        bottom(bottom),
-        confidence(confidence),
-        class_label(class_label) {}
-};
-
-typedef std::vector<Box> BoxArray;
-
-class Infer {
- public:
-  virtual ~Infer() = default;
-  virtual BoxArray forward(const Image &image, void *stream = nullptr) = 0;
-  virtual std::vector<BoxArray> forwards(const std::vector<Image> &images,
-                                         void *stream = nullptr) = 0;
-};
-
-std::shared_ptr<Infer> load(const std::string &engine_file, Type type,
-                            float confidence_threshold = 0.25f, float nms_threshold = 0.5f);
-
-const char *type_name(Type type);
-std::tuple<uint8_t, uint8_t, uint8_t> hsv2bgr(float h, float s, float v);
-std::tuple<uint8_t, uint8_t, uint8_t> random_color(int id);
 
 }  // namespace yolo
 

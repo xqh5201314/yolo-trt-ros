@@ -36,6 +36,32 @@ constexpr int kNumCameras = 6;
 // 5-Task OpenCV Visualizer (Detect / Segment / Pose / OBB / Depth)
 // ============================================================================
 
+std::tuple<uint8_t, uint8_t, uint8_t> hsv2bgr(float h, float s, float v) {
+  const int h_i = static_cast<int>(h * 6);
+  const float f = h * 6 - h_i;
+  const float p = v * (1 - s);
+  const float q = v * (1 - f * s);
+  const float t = v * (1 - (1 - f) * s);
+  float r, g, b;
+  switch (h_i) {
+    case 0: r = v; g = t; b = p; break;
+    case 1: r = q; g = v; b = p; break;
+    case 2: r = p; g = v; b = t; break;
+    case 3: r = p; g = q; b = v; break;
+    case 4: r = t; g = p; b = v; break;
+    case 5: r = v; g = p; b = q; break;
+    default: r = 1; g = 1; b = 1; break;
+  }
+  return std::make_tuple(static_cast<uint8_t>(b * 255), static_cast<uint8_t>(g * 255),
+                         static_cast<uint8_t>(r * 255));
+}
+
+std::tuple<uint8_t, uint8_t, uint8_t> random_color(int id) {
+  float h_plane = ((((unsigned int)id << 2) ^ 0x937151) % 100) / 100.0f;
+  float s_plane = ((((unsigned int)id << 3) ^ 0x315793) % 100) / 100.0f;
+  return hsv2bgr(h_plane, s_plane, 1);
+}
+
 struct VisualizeOptions {
   float mask_threshold = 0.5f;
   float mask_alpha = 0.45f;
@@ -111,7 +137,7 @@ void draw_detect_or_seg_or_pose(cv::Mat &image, const yolo::FrameResult &result,
 
   for (const auto &obj : result.objects) {
     uint8_t b, g, r;
-    std::tie(b, g, r) = yolo::random_color(obj.class_label);
+    std::tie(b, g, r) = random_color(obj.class_label);
     cv::Scalar color(b, g, r);
 
     // 1. Instance segmentation mask overlay (if present)
@@ -163,7 +189,7 @@ void draw_detect_or_seg_or_pose(cv::Mat &image, const yolo::FrameResult &result,
             if (ka.confidence >= opts.keypoint_threshold &&
                 kb.confidence >= opts.keypoint_threshold) {
               uint8_t lb, lg, lr;
-              std::tie(lb, lg, lr) = yolo::random_color(e + 100);
+              std::tie(lb, lg, lr) = random_color(e + 100);
               cv::line(image, cv::Point(static_cast<int>(ka.x), static_cast<int>(ka.y)),
                        cv::Point(static_cast<int>(kb.x), static_cast<int>(kb.y)),
                        cv::Scalar(lb, lg, lr), 2, cv::LINE_AA);
@@ -175,7 +201,7 @@ void draw_detect_or_seg_or_pose(cv::Mat &image, const yolo::FrameResult &result,
         const auto &kp = obj.keypoints[k];
         if (kp.confidence >= opts.keypoint_threshold) {
           uint8_t kb, kg, kr;
-          std::tie(kb, kg, kr) = yolo::random_color(k + 200);
+          std::tie(kb, kg, kr) = random_color(k + 200);
           cv::circle(image, cv::Point(static_cast<int>(kp.x), static_cast<int>(kp.y)), 4,
                      cv::Scalar(kb, kg, kr), -1, cv::LINE_AA);
         }
@@ -187,7 +213,7 @@ void draw_detect_or_seg_or_pose(cv::Mat &image, const yolo::FrameResult &result,
 void draw_obb(cv::Mat &image, const yolo::FrameResult &result) {
   for (const auto &obj : result.objects) {
     uint8_t b, g, r;
-    std::tie(b, g, r) = yolo::random_color(obj.class_label);
+    std::tie(b, g, r) = random_color(obj.class_label);
     cv::Scalar color(b, g, r);
 
     float angle_deg = obj.angle * 180.0f / static_cast<float>(CV_PI);

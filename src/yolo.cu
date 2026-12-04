@@ -10,7 +10,6 @@
 #include <cstring>
 #include <memory>
 #include <string>
-#include <tuple>
 #include <vector>
 
 #include "infer.hpp"
@@ -1517,39 +1516,10 @@ class DepthTask : public YoloTaskBase {
   }
 };
 
-class LegacyDetectAdapter : public Infer {
- public:
-  explicit LegacyDetectAdapter(std::shared_ptr<ITaskInfer> impl) : impl_(std::move(impl)) {}
-
-  virtual BoxArray forward(const Image &image, void *stream = nullptr) override {
-    auto out = forwards({image}, stream);
-    return out.empty() ? BoxArray{} : out[0];
-  }
-
-  virtual std::vector<BoxArray> forwards(const std::vector<Image> &images,
-                                         void *stream = nullptr) override {
-    auto frames = impl_->forwards(images, stream);
-    std::vector<BoxArray> results;
-    results.reserve(frames.size());
-    for (const auto &frame : frames) {
-      BoxArray arr;
-      arr.reserve(frame.objects.size());
-      for (const auto &obj : frame.objects) {
-        arr.emplace_back(obj.left, obj.top, obj.right, obj.bottom, obj.confidence, obj.class_label);
-      }
-      results.emplace_back(std::move(arr));
-    }
-    return results;
-  }
-
- private:
-  std::shared_ptr<ITaskInfer> impl_;
-};
-
 }  // namespace
 
 // ============================================================================
-// 5. Matrix Validator, Factory, Parsers & Legacy API
+// 5. Matrix Validator, Factory & Parsers
 // ============================================================================
 
 bool is_model_task_supported(ModelVersion version, TaskType task) {
@@ -1703,21 +1673,6 @@ const char *head_name(HeadType head) {
   }
 }
 
-const char *type_name(Type type) {
-  switch (type) {
-    case Type::V3:  return "YoloV3";
-    case Type::V5:  return "YoloV5";
-    case Type::X:   return "YoloX";
-    case Type::V8:  return "YoloV8";
-    case Type::V10: return "YoloV10";
-    case Type::V11: return "YoloV11";
-    case Type::V12: return "YoloV12";
-    case Type::V13: return "YoloV13";
-    case Type::V26: return "YoloV26";
-    default:        return "Unknown";
-  }
-}
-
 bool parse_model_version(const std::string &str, ModelVersion &out) {
   std::string s = to_lower_str(str);
   if (s == "v3" || s == "yolov3") { out = ModelVersion::V3; return true; }
@@ -1805,62 +1760,6 @@ bool parse_obb_e2e_layout(const std::string &str, ObbE2ELayout &out) {
   if (s == "xywh_angle_conf_cls") { out = ObbE2ELayout::XYWH_ANGLE_CONF_CLS; return true; }
   if (s == "xywh_angle_cls_conf") { out = ObbE2ELayout::XYWH_ANGLE_CLS_CONF; return true; }
   return false;
-}
-
-std::shared_ptr<Infer> load(const std::string &engine_file, Type type, float confidence_threshold,
-                            float nms_threshold) {
-  ModelVersion ver = ModelVersion::Unknown;
-  switch (type) {
-    case Type::V3:  ver = ModelVersion::V3; break;
-    case Type::V5:  ver = ModelVersion::V5; break;
-    case Type::X:   ver = ModelVersion::X; break;
-    case Type::V8:  ver = ModelVersion::V8; break;
-    case Type::V10: ver = ModelVersion::V10; break;
-    case Type::V11: ver = ModelVersion::V11; break;
-    case Type::V12: ver = ModelVersion::V12; break;
-    case Type::V13: ver = ModelVersion::V13; break;
-    case Type::V26: ver = ModelVersion::V26; break;
-    default:
-      INFO("Unsupport type %d", static_cast<int>(type));
-      return nullptr;
-  }
-
-  ModelConfig cfg;
-  cfg.engine_file = engine_file;
-  cfg.version = ver;
-  cfg.task = TaskType::Detect;
-  cfg.layout = OutputLayout::Auto;
-  cfg.confidence_threshold = confidence_threshold;
-  cfg.nms_threshold = nms_threshold;
-
-  auto task = load(cfg);
-  return task ? std::make_shared<LegacyDetectAdapter>(std::move(task)) : nullptr;
-}
-
-std::tuple<uint8_t, uint8_t, uint8_t> hsv2bgr(float h, float s, float v) {
-  const int h_i = static_cast<int>(h * 6);
-  const float f = h * 6 - h_i;
-  const float p = v * (1 - s);
-  const float q = v * (1 - f * s);
-  const float t = v * (1 - (1 - f) * s);
-  float r, g, b;
-  switch (h_i) {
-    case 0: r = v; g = t; b = p; break;
-    case 1: r = q; g = v; b = p; break;
-    case 2: r = p; g = v; b = t; break;
-    case 3: r = p; g = q; b = v; break;
-    case 4: r = t; g = p; b = v; break;
-    case 5: r = v; g = p; b = q; break;
-    default: r = 1; g = 1; b = 1; break;
-  }
-  return std::make_tuple(static_cast<uint8_t>(b * 255), static_cast<uint8_t>(g * 255),
-                         static_cast<uint8_t>(r * 255));
-}
-
-std::tuple<uint8_t, uint8_t, uint8_t> random_color(int id) {
-  float h_plane = ((((unsigned int)id << 2) ^ 0x937151) % 100) / 100.0f;
-  float s_plane = ((((unsigned int)id << 3) ^ 0x315793) % 100) / 100.0f;
-  return hsv2bgr(h_plane, s_plane, 1);
 }
 
 }  // namespace yolo

@@ -7,7 +7,7 @@
 ## 核心特性
 
 - **极简 6 文件扁平架构（零子目录）**：
-  - 核心库与 ROS 节点全部收口为 6 个扁平文件（~4,080 行），对外仅暴露单一公开头文件 [`src/yolo.hpp`](src/yolo.hpp)，阅读、集成与二次开发零心智负担。
+  - 核心库与 ROS 节点全部收口为 6 个扁平文件（~3,960 行），对外仅暴露单一公开头文件 [`src/yolo.hpp`](src/yolo.hpp)（189 行），阅读、集成与二次开发零心智负担。
 - **TensorRT 8 & TensorRT 10 双版本统一封装**：
   - 在 [`src/infer.hpp`](src/infer.hpp) / [`src/infer.cu`](src/infer.cu) 中通过编译宏自动切换 TRT 8（`enqueueV2` / Binding API）与 TRT 10（`enqueueV3` / IOTensor API），并内置头文件版本 `static_assert` 强校验。
 - **Plan-A CUDA Graph 加速与自动回退**：
@@ -29,7 +29,6 @@
 - **多模型并发调度 & 分阶段计时**：
   - 每个模型槽位绑定独立线程安全的 `cpm::Instance`（[`src/cpm.hpp`](src/cpm.hpp)）与独立非阻塞 `cudaStream_t`。
   - 内置 4 点 CUDA Event 分阶段计时，不引入额外流同步，直接通过 `ITaskInfer::last_timing()` 获取 `preprocess_ms`、`infer_ms`、`postprocess_ms`、`total_ms`。
-- **100% 向后兼容**：保留旧版单检测接口 `yolo::load(engine_file, yolo::Type, conf, nms)`。
 
 ---
 
@@ -40,7 +39,7 @@ src/
 ├── infer.hpp      # TensorRT 8/10 统一推理接口、Memory<T> 增长缓存、Timer 与 CUDA Graph 控制
 ├── infer.cu       # TensorRT 8/10 实现 + Plan-A CUDA Graph 捕获/缓存/回放与自动回退
 ├── cpm.hpp        # 线程安全生产者-消费者异步合批框架
-├── yolo.hpp       # 唯一公开头文件（五大任务统一类型/API、严格支持矩阵与旧版兼容层）
+├── yolo.hpp       # 唯一公开头文件（五大任务统一类型/API 与严格支持矩阵）
 ├── yolo.cu        # 全套 CUDA 算子与实现（融合 Letterbox、FastNMS/ProbIoU NMS、5 任务解码与工厂）
 └── detect.cpp     # ROS 1 6 路环视主节点（单/多模型 YAML 并发 + 内置 5 任务 OpenCV 可视化）
 ```
