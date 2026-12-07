@@ -110,7 +110,7 @@ bool cg_active = infer->cuda_graph_active();         // 确认 CUDA Graph 已捕
   - `<output_topic_prefix>_{1..6}`（`sensor_msgs/Image`，`bgr8` 可视化图）
   - `<depth_raw_topic_prefix>_{1..6}`（`sensor_msgs/Image`，`32FC1` 原始米制深度图）
   - `combined_result_{1..6}`（`sensor_msgs/Image`，`bgr8`，开启 `combine_overlay: true` 时叠加所有非深度任务）
-- **配置模式**：同时支持单模型 ROS 参数启动（`engine_file` / `yolo_type` / `task_type` / `use_cuda_graph` 等）与多模型 YAML `models:` 列表并发启动。
+- **配置模式**：同时支持单模型 ROS 参数启动（`engine_file` / `yolo_type` / `task_type` / `use_cuda_graph` 等）与多模型 YAML `models:` 列表并发启动；可视化类别名与骨架通过 ROS 参数（`coco_labels` / `dota_labels` / `coco_skeleton` 或每模型 `labels` / `skeleton`）配置，源码中零硬编码标签表。
 
 ---
 

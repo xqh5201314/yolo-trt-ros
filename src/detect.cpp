@@ -22,6 +22,7 @@
 #include <sstream>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "cpm.hpp"
@@ -69,49 +70,13 @@ struct VisualizeOptions {
   float depth_min = 0.0f;  // If depth_max > depth_min, clip to [depth_min, depth_max]
   float depth_max = 0.0f;  // Otherwise auto min-max normalize per frame
   int depth_colormap = cv::COLORMAP_TURBO;
+  std::vector<std::string> labels;
+  std::vector<std::pair<int, int>> skeleton;
 };
 
-const char *kCocoLabels[] = {
-    "person",        "bicycle",      "car",           "motorcycle",    "airplane",
-    "bus",           "train",        "truck",         "boat",          "traffic light",
-    "fire hydrant",  "stop sign",    "parking meter", "bench",         "bird",
-    "cat",           "dog",          "horse",         "sheep",         "cow",
-    "elephant",      "bear",         "zebra",         "giraffe",       "backpack",
-    "umbrella",      "handbag",      "tie",           "suitcase",      "frisbee",
-    "skis",          "snowboard",    "sports ball",   "kite",          "baseball bat",
-    "baseball glove","skateboard",   "surfboard",     "tennis racket", "bottle",
-    "wine glass",    "cup",          "fork",          "knife",         "spoon",
-    "bowl",          "banana",       "apple",         "sandwich",      "orange",
-    "broccoli",      "carrot",       "hot dog",       "pizza",         "donut",
-    "cake",          "chair",        "couch",         "potted plant",  "bed",
-    "dining table",  "toilet",       "tv",            "laptop",        "mouse",
-    "remote",        "keyboard",     "cell phone",    "microwave",     "oven",
-    "toaster",       "sink",         "refrigerator",  "book",          "clock",
-    "vase",          "scissors",     "teddy bear",    "hair drier",    "toothbrush"};
-
-constexpr int kNumCocoLabels = sizeof(kCocoLabels) / sizeof(kCocoLabels[0]);
-
-const char *kDotaLabels[] = {
-    "plane",            "ship",              "storage tank", "baseball diamond",
-    "tennis court",     "basketball court",  "ground track field", "harbor",
-    "bridge",           "large vehicle",     "small vehicle", "helicopter",
-    "roundabout",       "soccer ball field", "swimming pool"};
-
-constexpr int kNumDotaLabels = sizeof(kDotaLabels) / sizeof(kDotaLabels[0]);
-
-// Standard COCO 17-keypoint skeleton (0-based indices)
-const int kCocoSkeleton[][2] = {
-    {15, 13}, {13, 11}, {16, 14}, {14, 12}, {11, 12}, {5, 11}, {6, 12},
-    {5, 6},   {5, 7},   {6, 8},   {7, 9},   {8, 10},  {1, 2},  {0, 1},
-    {0, 2},   {1, 3},   {2, 4},   {3, 5},   {4, 6}};
-
-constexpr int kNumCocoSkeleton = sizeof(kCocoSkeleton) / sizeof(kCocoSkeleton[0]);
-
-std::string get_label_name(yolo::TaskType task, int class_label) {
-  if (task == yolo::TaskType::OBB) {
-    if (class_label >= 0 && class_label < kNumDotaLabels) return kDotaLabels[class_label];
-  } else {
-    if (class_label >= 0 && class_label < kNumCocoLabels) return kCocoLabels[class_label];
+std::string get_label_name(const VisualizeOptions &opts, int class_label) {
+  if (class_label >= 0 && class_label < static_cast<int>(opts.labels.size())) {
+    return opts.labels[class_label];
   }
   return "class_" + std::to_string(class_label);
 }
@@ -172,28 +137,26 @@ void draw_detect_or_seg_or_pose(cv::Mat &image, const yolo::FrameResult &result,
     // 2. Bounding box & label
     cv::rectangle(image, cv::Point(static_cast<int>(obj.left), static_cast<int>(obj.top)),
                   cv::Point(static_cast<int>(obj.right), static_cast<int>(obj.bottom)), color, 3);
-    std::string name = get_label_name(result.task, obj.class_label);
+    std::string name = get_label_name(opts, obj.class_label);
     std::string caption = cv::format("%s %.2f", name.c_str(), obj.confidence);
     draw_label_tag(image, static_cast<int>(obj.left), static_cast<int>(obj.top), caption, color);
 
     // 3. Pose keypoints & skeleton (if present)
     if (!obj.keypoints.empty()) {
       const int num_kpts = static_cast<int>(obj.keypoints.size());
-      if (num_kpts >= 17) {
-        for (int e = 0; e < kNumCocoSkeleton; ++e) {
-          int idx_a = kCocoSkeleton[e][0];
-          int idx_b = kCocoSkeleton[e][1];
-          if (idx_a < num_kpts && idx_b < num_kpts) {
-            const auto &ka = obj.keypoints[idx_a];
-            const auto &kb = obj.keypoints[idx_b];
-            if (ka.confidence >= opts.keypoint_threshold &&
-                kb.confidence >= opts.keypoint_threshold) {
-              uint8_t lb, lg, lr;
-              std::tie(lb, lg, lr) = random_color(e + 100);
-              cv::line(image, cv::Point(static_cast<int>(ka.x), static_cast<int>(ka.y)),
-                       cv::Point(static_cast<int>(kb.x), static_cast<int>(kb.y)),
-                       cv::Scalar(lb, lg, lr), 2, cv::LINE_AA);
-            }
+      for (size_t e = 0; e < opts.skeleton.size(); ++e) {
+        int idx_a = opts.skeleton[e].first;
+        int idx_b = opts.skeleton[e].second;
+        if (idx_a >= 0 && idx_b >= 0 && idx_a < num_kpts && idx_b < num_kpts) {
+          const auto &ka = obj.keypoints[idx_a];
+          const auto &kb = obj.keypoints[idx_b];
+          if (ka.confidence >= opts.keypoint_threshold &&
+              kb.confidence >= opts.keypoint_threshold) {
+            uint8_t lb, lg, lr;
+            std::tie(lb, lg, lr) = random_color(static_cast<int>(e) + 100);
+            cv::line(image, cv::Point(static_cast<int>(ka.x), static_cast<int>(ka.y)),
+                     cv::Point(static_cast<int>(kb.x), static_cast<int>(kb.y)),
+                     cv::Scalar(lb, lg, lr), 2, cv::LINE_AA);
           }
         }
       }
@@ -210,7 +173,7 @@ void draw_detect_or_seg_or_pose(cv::Mat &image, const yolo::FrameResult &result,
   }
 }
 
-void draw_obb(cv::Mat &image, const yolo::FrameResult &result) {
+void draw_obb(cv::Mat &image, const yolo::FrameResult &result, const VisualizeOptions &opts) {
   for (const auto &obj : result.objects) {
     uint8_t b, g, r;
     std::tie(b, g, r) = random_color(obj.class_label);
@@ -231,7 +194,7 @@ void draw_obb(cv::Mat &image, const yolo::FrameResult &result) {
     }
     cv::polylines(image, poly, true, color, 3, cv::LINE_AA);
 
-    std::string name = get_label_name(yolo::TaskType::OBB, obj.class_label);
+    std::string name = get_label_name(opts, obj.class_label);
     std::string caption = cv::format("%s %.2f", name.c_str(), obj.confidence);
     draw_label_tag(image, static_cast<int>(min_x), static_cast<int>(min_y), caption, color);
   }
@@ -312,7 +275,7 @@ void draw_frame_result(cv::Mat &image, const yolo::FrameResult &result,
   }
 
   if (result.task == yolo::TaskType::OBB) {
-    draw_obb(image, result);
+    draw_obb(image, result, opts);
   } else {
     draw_detect_or_seg_or_pose(image, result, opts);
   }
@@ -368,6 +331,38 @@ bool xmlrpc_get_bool(XmlRpc::XmlRpcValue &dict, const std::string &key, bool &ou
   if (dict[key].getType() != XmlRpc::XmlRpcValue::TypeBoolean) return false;
   out = static_cast<bool>(dict[key]);
   return true;
+}
+
+bool parse_string_list(XmlRpc::XmlRpcValue &val, std::vector<std::string> &out) {
+  if (val.getType() != XmlRpc::XmlRpcValue::TypeArray) return false;
+  out.clear();
+  out.reserve(val.size());
+  for (int i = 0; i < val.size(); ++i) {
+    if (val[i].getType() == XmlRpc::XmlRpcValue::TypeString) {
+      out.push_back(static_cast<std::string>(val[i]));
+    }
+  }
+  return !out.empty();
+}
+
+bool parse_skeleton_list(XmlRpc::XmlRpcValue &val, std::vector<std::pair<int, int>> &out) {
+  if (val.getType() != XmlRpc::XmlRpcValue::TypeArray) return false;
+  out.clear();
+  out.reserve(val.size());
+  for (int i = 0; i < val.size(); ++i) {
+    if (val[i].getType() == XmlRpc::XmlRpcValue::TypeArray && val[i].size() == 2 &&
+        val[i][0].getType() == XmlRpc::XmlRpcValue::TypeInt &&
+        val[i][1].getType() == XmlRpc::XmlRpcValue::TypeInt) {
+      out.emplace_back(static_cast<int>(val[i][0]), static_cast<int>(val[i][1]));
+    }
+  }
+  return !out.empty();
+}
+
+bool load_xmlrpc_param(ros::NodeHandle &pnh, ros::NodeHandle &nh, const std::string &key,
+                       XmlRpc::XmlRpcValue &out) {
+  return pnh.getParam(key, out) || nh.getParam(key, out) ||
+         pnh.getParam("vis_defaults/" + key, out);
 }
 
 std::string default_topic_prefix(yolo::TaskType task, const std::string &name, bool multi_model) {
@@ -464,6 +459,8 @@ bool parse_slot_from_xmlrpc(XmlRpc::XmlRpcValue &entry, size_t idx, ModelSlotCon
     out.vis.keypoint_threshold = static_cast<float>(v);
   if (xmlrpc_get_double(entry, "depth_min", v)) out.vis.depth_min = static_cast<float>(v);
   if (xmlrpc_get_double(entry, "depth_max", v)) out.vis.depth_max = static_cast<float>(v);
+  if (entry.hasMember("labels")) parse_string_list(entry["labels"], out.vis.labels);
+  if (entry.hasMember("skeleton")) parse_skeleton_list(entry["skeleton"], out.vis.skeleton);
   xmlrpc_get_bool(entry, "use_cuda_graph", out.model.use_cuda_graph);
 
   out.output_topic_prefix = default_topic_prefix(out.model.task, out.name, true);
@@ -798,6 +795,21 @@ int main(int argc, char **argv) {
   get_param("save_output", save_output, false);
   get_param("combine_overlay", combine_overlay, false);
 
+  // 从 multi_task.yaml (ROS 参数) 加载默认类别标签与骨架配置
+  std::vector<std::string> default_coco_labels;
+  std::vector<std::string> default_dota_labels;
+  std::vector<std::pair<int, int>> default_coco_skeleton;
+  XmlRpc::XmlRpcValue vis_param;
+  if (load_xmlrpc_param(pnh, nh, "coco_labels", vis_param)) {
+    parse_string_list(vis_param, default_coco_labels);
+  }
+  if (load_xmlrpc_param(pnh, nh, "dota_labels", vis_param)) {
+    parse_string_list(vis_param, default_dota_labels);
+  }
+  if (load_xmlrpc_param(pnh, nh, "coco_skeleton", vis_param)) {
+    parse_skeleton_list(vis_param, default_coco_skeleton);
+  }
+
   std::vector<ModelSlotConfig> slot_configs;
 
   // 优先检查多模型配置列表 (~models 或全局 /models)
@@ -854,8 +866,24 @@ int main(int argc, char **argv) {
     std::string default_vis = default_topic_prefix(cfg.model.task, "default", false);
     get_param("output_topic_prefix", cfg.output_topic_prefix, default_vis);
     get_param("depth_raw_topic_prefix", cfg.depth_raw_topic_prefix, std::string("depth_raw"));
+    if (pnh.getParam("labels", vis_param) || nh.getParam("labels", vis_param)) {
+      parse_string_list(vis_param, cfg.vis.labels);
+    }
+    if (pnh.getParam("skeleton", vis_param) || nh.getParam("skeleton", vis_param)) {
+      parse_skeleton_list(vis_param, cfg.vis.skeleton);
+    }
 
     slot_configs.push_back(std::move(cfg));
+  }
+
+  for (auto &cfg : slot_configs) {
+    if (cfg.vis.labels.empty()) {
+      cfg.vis.labels =
+          (cfg.model.task == yolo::TaskType::OBB) ? default_dota_labels : default_coco_labels;
+    }
+    if (cfg.vis.skeleton.empty() && cfg.model.task == yolo::TaskType::Pose) {
+      cfg.vis.skeleton = default_coco_skeleton;
+    }
   }
 
   YoloDetectNode yolo_node(slot_configs, save_output, combine_overlay);
