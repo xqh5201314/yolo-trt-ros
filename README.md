@@ -7,7 +7,7 @@
 ## 核心特性
 
 - **极简 6 文件扁平架构（零子目录）**：
-  - 核心库与 ROS 节点全部收口为 6 个扁平文件（~3,500 行），对外仅暴露单一公开头文件 [`src/yolo.hpp`](src/yolo.hpp)（130 行、`ModelConfig` 仅 6 个字段），只认标准 Ultralytics YOLO 官方格式，阅读、集成与二次开发零心智负担。
+  - 核心推理库与 ROS 节点全部收口为 6 个扁平文件（~5,000 行），对外仅暴露单一公开头文件 [`src/yolo.hpp`](src/yolo.hpp)（200 行，`ModelConfig` 仅 7 个字段，内置 `ITaskInfer` / `IGpuJpegDecoder` / `IGpuGridRenderer` 统一接口），只认标准 Ultralytics YOLO 官方格式，阅读、集成与二次开发零心智负担。
 - **TensorRT 8 & TensorRT 10 双版本统一封装**：
   - 在 [`src/infer.hpp`](src/infer.hpp) / [`src/infer.cu`](src/infer.cu) 中通过编译宏自动切换 TRT 8（`enqueueV2` / Binding API）与 TRT 10（`enqueueV3` / IOTensor API），并内置头文件版本 `static_assert` 强校验。
 - **Plan-A CUDA Graph 加速与自动回退**：
@@ -41,9 +41,9 @@ src/
 ├── infer.hpp      # TensorRT 8/10 统一推理接口、Memory<T> 增长缓存、Timer 与 CUDA Graph 控制
 ├── infer.cu       # TensorRT 8/10 实现 + Plan-A CUDA Graph 捕获/缓存/回放与自动回退
 ├── cpm.hpp        # 线程安全生产者-消费者异步合批框架
-├── yolo.hpp       # 唯一公开头文件（五大任务统一类型/API 与严格支持矩阵）
-├── yolo.cu        # 全套 CUDA 算子与实现（融合 Letterbox、FastNMS/ProbIoU NMS、5 任务解码与工厂）
-└── detect.cpp     # ROS 1 6 路环视主节点（单/多模型 YAML 并发 + 内置 5 任务 OpenCV 可视化）
+├── yolo.hpp       # 唯一公开头文件（5 任务统一类型/API、严格支持矩阵、GPU 解码与拼图接口）
+├── yolo.cu        # 全套 CUDA 算子实现（6 通道 nvJPEG、融合 Letterbox、NMS、批量掩码、GPU 拼图/Turbo LUT）
+└── detect.cpp     # ROS 1 6 路环视主节点（三阶段三缓冲异步流水线 + 多模型 YAML 并发 + 按需可视化）
 ```
 
 ---
@@ -52,13 +52,14 @@ src/
 
 ```mermaid
 flowchart TD
-    IN["输入图像 (Host BGR8 或共享显存 GPU BGR8)"] --> SCHED["独立模型槽位: cpm::Instance + 非阻塞 cudaStream_t"]
-    SCHED --> FAC["yolo.cu: yolo::load(ModelConfig) 严格矩阵校验与工厂路由"]
-    FAC --> TASKS["yolo.cu: Detect / Segment / Pose / OBB / Depth + YoloTaskBase"]
-    TASKS --> PRE["yolo.cu: CUDA 单核融合 Letterbox 预处理"]
-    TASKS --> TRT["infer.cu: TRT 8 (enqueueV2) / TRT 10 (enqueueV3) + Plan-A CUDA Graph"]
-    TASKS --> POST["yolo.cu: CUDA 解码 + FastNMS / ProbIoU NMS / ROI Mask / Unletterbox Depth"]
-    POST --> OUT["yolo.hpp: FrameResult (检测框 / 实例掩码 / 关键点 / 旋转框 / 米制深度图)"]
+    IN["ROS 1 6 路同步压缩图像 (ApproximateTime)"] --> S0["Stage 0 (回调): 零拷贝暂存最新帧，超载丢帧前置零 GPU 浪费"]
+    S0 --> S1["Stage 1 (按需 1 帧预解码): 6 线程并行 nvJPEGx6 高优先级流 / CPUx6 + DMA -> 三缓冲显存槽"]
+    S1 --> S2["Stage 2 (多模型并发推理): N 个独立 cpm::Instance + 非阻塞 cudaStream_t"]
+    S2 --> PRE["yolo.cu: 单核融合 Letterbox + 固定分辨率仿射 H2D 缓存"]
+    PRE --> TRT["infer.cu: TRT 8 (enqueueV2) / TRT 10 (enqueueV3) + Plan-A CUDA Graph"]
+    TRT --> POST["yolo.cu: CUDA 解码 + FastNMS / ProbIoU NMS / 单核批量 ROI Mask / Unletterbox Depth"]
+    POST --> GVIS["yolo.cu: GPU 3x2 区域缩略拼图 + Segment 掩码融合 + 深度 Min/Max & 常量内存 Turbo LUT"]
+    GVIS --> S3["Stage 3 (独立 CPU 发布线程): 细框 / 骨架 / 文字标签绘制 + 按需 ROS 发布 (combined_grid / depth_grid / 单路话题)"]
 ```
 
 ---
@@ -93,14 +94,19 @@ cfg.task = yolo::TaskType::Segment;
 cfg.confidence_threshold = 0.25f;
 cfg.nms_threshold = 0.45f;
 cfg.use_cuda_graph = true;              // 固定分辨率场景推荐开启 Plan-A CUDA Graph
+cfg.depth_host_copy = true;             // Depth 任务设为 false 可保留深度在显存，避免无谓 D2H
 
 auto infer = yolo::load(cfg);
 
-// 单模型直接传 Host BGR8；多模型并发可传共享显存 yolo::Image::from_gpu(d_bgr, w, h)
+// 1) 单模型直接传 Host BGR8；多模型并发可配合 create_gpu_jpeg_decoder(6, 3) 直接传显存指针
 yolo::Image img(bgr_data, width, height);
 yolo::FrameResult res = infer->forward(img, cuda_stream);
 yolo::InferTiming timing = infer->last_timing();     // pre / infer / post / total (ms)
 bool cg_active = infer->cuda_graph_active();         // 确认 CUDA Graph 已捕获激活
+
+// 2) 可选：6 路 GPU 并行解码与 GPU 3x2 拼图/掩码/Turbo 深度着色（同样零 ROS / 零 OpenCV 依赖）
+auto jpeg_dec = yolo::create_gpu_jpeg_decoder(6, 3);
+auto grid_ren = yolo::create_gpu_grid_renderer();
 ```
 
 ### 2. ROS 1 6 路环视节点（[`src/detect.cpp`](src/detect.cpp)）
@@ -149,13 +155,15 @@ bool cg_active = infer->cuda_graph_active();         // 确认 CUDA Graph 已捕
 
 ### ROS 1 6 路自动驾驶实测验证（nuScenes v1.0-mini，6 × `1600×900`）
 
-已通过真实开源 **nuScenes v1.0-mini 6 路环视相机（`1600×900`）ROS 1 Bag** 验证 TRT 8.6.1.6 与 TRT 10.10.0.31 全链路：
-- TRT 8 / TRT 10 单模型与 5 模型并发全量 42 路 ROS 话题（含 `32FC1` 原始米制深度懒拷贝）端到端回归全部通过，`depth_raw` 均值误差 `0.00 m`。
-- **5 模型并发（Detect + Segment + Pose + OBB + Depth）× 6 路 `1600×900` 极限吞吐演进（RTX 4060 Laptop 55W，`2.5x` 压测）**：
+已通过真实开源 **nuScenes v1.0-mini 6 路环视相机（`1600×900`，原始 `11.5 Hz`）ROS 1 Bag** 验证 TRT 8.6.1.6 与 TRT 10.10.0.31 全链路：
+- TRT 8 / TRT 10 单模型与 5 模型并发全量 **42 路全尺寸 ROS 话题**（含 `32FC1` 原始米制深度懒拷贝）端到端回归全部通过，`depth_raw` 均值误差 `0.00 m`；全 42 路并发发布帧率亦由初版 `2.9 fps` 提升至 **`8.2 fps`**。
+- **5 模型并发（Detect + Segment + Pose + OBB + Depth）× 6 路 `1600×900` 性能演进（RTX 4060 Laptop 55W）**：
 
-| 优化阶段 | 解码 / 上传 | 5 模型推理 | 可视化拼图 | 实测帧率（峰值 / 容量） |
+| 优化阶段 / 运行模式 | 解码 / 上传 | 5 模型推理 | 可视化与拼图 | 实测帧率 / 端到端延迟 |
 | :--- | :---: | :---: | :---: | :---: |
-| 初版（`Debug -O0` + 全话题无条件渲染） | CPU 串行 | `~75 ms` | `~220 ms` | `~2.9 fps` |
+| 初版（`Debug -O0` + 全话题无条件渲染） | CPU 串行 | `~75 ms` | `~220 ms` | `~2.9 fps`（`~340 ms`） |
 | `Release -O3` + 按需订阅渲染 + SIMD 深度着色 | `38 + 2.5 ms` | `~72 ms` | `~52 ms` | `~6.2 fps`（**2.1×**） |
-| `nvJPEG` + GPU 拼图/掩码/Turbo LUT + 深度懒拷贝 | `13 + 0.0 ms` | `~62 ms` | `~3.2 ms` | `~13.0 fps`（**4.5×**，跑满 11.5 Hz 原始 bag） |
-| **6 通道并行解码 + 三阶段三缓冲异步流水线** | `3.8~10 ms`（重叠隐藏） | `56~63 ms` | GPU `1.2ms` + CPU `1.7ms`（重叠隐藏） | **持续 `14.4 ~ 15.4 fps`，峰值 `16.1 fps`（约 5.3×）** |
+| CUDA v1（`nvJPEG` + GPU 拼图/掩码/Turbo LUT + 深度懒拷贝） | `13 + 0.0 ms` | `~62 ms` | `~3.2 ms` | `~13.0 fps`（**4.5×**，跑满原始 bag） |
+| **本轮 1× 实机 RViz（`nvJPEGx6` + 三阶段三缓冲流水线）** | **`3.7 ~ 4.5 ms`** | **`44 ~ 47 ms`** | GPU `1.3 ms` + CPU `1.5 ms` | **`e2e = 50.5 ms`，流水线容量 `21 ~ 22 fps`（`drop = 0`）** |
+| **本轮 `2.5x` 饱和压测（`use_nvjpeg: true`，`nvJPEGx6`）** | 重叠隐藏 | `59 ~ 65 ms` | GPU `1.2 ms` + CPU `1.8 ms` | TRT10 峰值 **`15.8 fps`** / TRT8 峰值 **`16.0 fps`**（持续 `14.7 ~ 15.1 fps`） |
+| **本轮 `2.5x` 饱和压测（`use_nvjpeg: false`，`CPUx6 + DMA`）** | `6.5 ~ 10 ms`（零 GPU 抢占） | `56 ~ 63 ms` | GPU `1.2 ms` + CPU `1.7 ms` | TRT10 峰值 **`16.0 fps`** / TRT8 峰值 **`16.1 fps`**（持续 `15.2 ~ 15.4 fps`，容量 `17.5 fps`） |
