@@ -674,6 +674,12 @@ class YoloDetectNode {
       }
     }
 
+    // 统计非深度任务数量（仅 1 个非深度任务时，combined_result 直接零拷贝复用该任务图像）
+    int non_depth_slots = 0;
+    for (const auto &slot : slots_) {
+      if (slot->cfg.model.task != yolo::TaskType::Depth) ++non_depth_slots;
+    }
+
     // 逐模型可视化与 ROS 发布
     for (size_t s = 0; s < slots_.size(); ++s) {
       const auto &slot = slots_[s];
@@ -727,12 +733,15 @@ class YoloDetectNode {
           sensor_msgs::ImagePtr img_msg =
               cv_bridge::CvImage(header, sensor_msgs::image_encodings::BGR8, vis_img).toImageMsg();
           slot->vis_pubs[c].publish(img_msg);
+          if (combine_overlay_ && !combined_pubs_.empty() && non_depth_slots == 1) {
+            combined_pubs_[c].publish(img_msg);
+          }
         }
       }
     }
 
-    // 可选：多模型叠加可视化输出（将所有非 Depth 任务绘制在同一张相机图上）
-    if (combine_overlay_ && !combined_pubs_.empty()) {
+    // 多非深度任务叠加输出（或仅深度任务时输出原始 RGB 到 combined_result_1..6）
+    if (combine_overlay_ && !combined_pubs_.empty() && non_depth_slots != 1) {
       for (int c = 0; c < kNumCameras; ++c) {
         cv::Mat combined = images[c].clone();
         for (size_t s = 0; s < slots_.size(); ++s) {
@@ -789,9 +798,9 @@ int main(int argc, char **argv) {
   };
 
   bool save_output = false;
-  bool combine_overlay = false;
+  bool combine_overlay = true;
   get_param("save_output", save_output, false);
-  get_param("combine_overlay", combine_overlay, false);
+  get_param("combine_overlay", combine_overlay, true);
 
   // 从 multi_task.yaml (ROS 参数) 加载默认类别标签与骨架配置
   std::vector<std::string> default_coco_labels;

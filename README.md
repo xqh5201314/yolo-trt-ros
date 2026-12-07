@@ -109,7 +109,7 @@ bool cg_active = infer->cuda_graph_active();         // 确认 CUDA Graph 已捕
 - **发布话题**：
   - `<output_topic_prefix>_{1..6}`（`sensor_msgs/Image`，`bgr8` 可视化图）
   - `<depth_raw_topic_prefix>_{1..6}`（`sensor_msgs/Image`，`32FC1` 原始米制深度图）
-  - `combined_result_{1..6}`（`sensor_msgs/Image`，`bgr8`，开启 `combine_overlay: true` 时叠加所有非深度任务）
+  - `combined_result_{1..6}`（`sensor_msgs/Image`，`bgr8`，默认 `combine_overlay: true` 统一叠加 1~4 个非深度任务；单非深度任务时零拷贝复用原图消息）
 - **配置模式**：统一通过 YAML `models:` 列表配置 **1 个或多个** 并发模型（支持每模型独立配置 `use_cuda_graph`、`confidence_threshold`、`nms_threshold` 等）；可视化类别名与骨架通过 ROS 参数（`coco_labels` / `dota_labels` / `coco_skeleton` 或每模型 `labels` / `skeleton`）配置，源码中零硬编码标签表与本机路径。
 
 ---
