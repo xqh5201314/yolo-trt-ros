@@ -361,12 +361,10 @@ bool parse_skeleton_list(XmlRpc::XmlRpcValue &val, std::vector<std::pair<int, in
 
 bool load_xmlrpc_param(ros::NodeHandle &pnh, ros::NodeHandle &nh, const std::string &key,
                        XmlRpc::XmlRpcValue &out) {
-  return pnh.getParam(key, out) || nh.getParam(key, out) ||
-         pnh.getParam("vis_defaults/" + key, out);
+  return pnh.getParam(key, out) || nh.getParam(key, out);
 }
 
-std::string default_topic_prefix(yolo::TaskType task, const std::string &name, bool multi_model) {
-  if (!multi_model && task == yolo::TaskType::Detect) return "detection_result";
+std::string default_topic_prefix(yolo::TaskType task, const std::string &name) {
   if (!name.empty() && name != "default") return name + "_result";
   switch (task) {
     case yolo::TaskType::Detect:  return "detection_result";
@@ -463,7 +461,7 @@ bool parse_slot_from_xmlrpc(XmlRpc::XmlRpcValue &entry, size_t idx, ModelSlotCon
   if (entry.hasMember("skeleton")) parse_skeleton_list(entry["skeleton"], out.vis.skeleton);
   xmlrpc_get_bool(entry, "use_cuda_graph", out.model.use_cuda_graph);
 
-  out.output_topic_prefix = default_topic_prefix(out.model.task, out.name, true);
+  out.output_topic_prefix = default_topic_prefix(out.model.task, out.name);
   xmlrpc_get_string(entry, "output_topic_prefix", out.output_topic_prefix);
   out.depth_raw_topic_prefix = (out.name != "default") ? (out.name + "_raw") : "depth_raw";
   xmlrpc_get_string(entry, "depth_raw_topic_prefix", out.depth_raw_topic_prefix);
@@ -810,73 +808,21 @@ int main(int argc, char **argv) {
     parse_skeleton_list(vis_param, default_coco_skeleton);
   }
 
-  std::vector<ModelSlotConfig> slot_configs;
-
-  // 优先检查多模型配置列表 (~models 或全局 /models)
+  // 从 YAML 加载模型配置列表 (~models 或全局 /models，支持 1 个或多个模型并发)
   XmlRpc::XmlRpcValue models_param;
-  bool has_models_list =
-      (pnh.getParam("models", models_param) || nh.getParam("models", models_param)) &&
-      models_param.getType() == XmlRpc::XmlRpcValue::TypeArray && models_param.size() > 0;
-
-  if (has_models_list) {
-    for (int i = 0; i < models_param.size(); ++i) {
-      ModelSlotConfig cfg;
-      if (!parse_slot_from_xmlrpc(models_param[i], static_cast<size_t>(i), cfg)) {
-        return -1;
-      }
-      slot_configs.push_back(std::move(cfg));
-    }
-  } else {
-    // 单模型模式
-    ModelSlotConfig cfg;
-    std::string task_str = "detect";
-    std::string yolo_type_str = "V26";
-    double confidence_threshold = 0.3;
-    double nms_threshold = 0.45;
-    double mask_threshold = 0.5;
-    double keypoint_threshold = 0.5;
-    double depth_min = 0.0;
-    double depth_max = 0.0;
-
-    get_param("engine_file", cfg.model.engine_file,
-              std::string("engine/detect/yolo26s/yolo26s_trt10.engine"));
-    bool has_task_param = pnh.hasParam("task_type") || nh.hasParam("task_type");
-    get_param("task_type", task_str, std::string("detect"));
-    get_param("yolo_type", yolo_type_str, std::string("V26"));
-    get_param("confidence_threshold", confidence_threshold, 0.3);
-    get_param("nms_threshold", nms_threshold, 0.45);
-    get_param("mask_threshold", mask_threshold, 0.5);
-    get_param("keypoint_threshold", keypoint_threshold, 0.5);
-    get_param("depth_min", depth_min, 0.0);
-    get_param("depth_max", depth_max, 0.0);
-    get_param("use_cuda_graph", cfg.model.use_cuda_graph, false);
-
-    if (!resolve_version_and_task(yolo_type_str, has_task_param, task_str, cfg.model.version,
-                                  cfg.model.task, "single_model")) {
-      return -1;
-    }
-
-    cfg.model.confidence_threshold = static_cast<float>(confidence_threshold);
-    cfg.model.nms_threshold = static_cast<float>(nms_threshold);
-    cfg.vis.mask_threshold = static_cast<float>(mask_threshold);
-    cfg.vis.keypoint_threshold = static_cast<float>(keypoint_threshold);
-    cfg.vis.depth_min = static_cast<float>(depth_min);
-    cfg.vis.depth_max = static_cast<float>(depth_max);
-
-    std::string default_vis = default_topic_prefix(cfg.model.task, "default", false);
-    get_param("output_topic_prefix", cfg.output_topic_prefix, default_vis);
-    get_param("depth_raw_topic_prefix", cfg.depth_raw_topic_prefix, std::string("depth_raw"));
-    if (pnh.getParam("labels", vis_param) || nh.getParam("labels", vis_param)) {
-      parse_string_list(vis_param, cfg.vis.labels);
-    }
-    if (pnh.getParam("skeleton", vis_param) || nh.getParam("skeleton", vis_param)) {
-      parse_skeleton_list(vis_param, cfg.vis.skeleton);
-    }
-
-    slot_configs.push_back(std::move(cfg));
+  if (!load_xmlrpc_param(pnh, nh, "models", models_param) ||
+      models_param.getType() != XmlRpc::XmlRpcValue::TypeArray || models_param.size() == 0) {
+    ROS_ERROR("Missing or empty 'models' YAML list. Launch via multi_task.launch with multi_task.yaml.");
+    return -1;
   }
 
-  for (auto &cfg : slot_configs) {
+  std::vector<ModelSlotConfig> slot_configs;
+  slot_configs.reserve(models_param.size());
+  for (int i = 0; i < models_param.size(); ++i) {
+    ModelSlotConfig cfg;
+    if (!parse_slot_from_xmlrpc(models_param[i], static_cast<size_t>(i), cfg)) {
+      return -1;
+    }
     if (cfg.vis.labels.empty()) {
       cfg.vis.labels =
           (cfg.model.task == yolo::TaskType::OBB) ? default_dota_labels : default_coco_labels;
@@ -884,6 +830,7 @@ int main(int argc, char **argv) {
     if (cfg.vis.skeleton.empty() && cfg.model.task == yolo::TaskType::Pose) {
       cfg.vis.skeleton = default_coco_skeleton;
     }
+    slot_configs.push_back(std::move(cfg));
   }
 
   YoloDetectNode yolo_node(slot_configs, save_output, combine_overlay);
