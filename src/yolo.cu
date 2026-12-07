@@ -382,34 +382,46 @@ __global__ void fast_nms_obb_kernel(float *bboxes, int max_image_boxes, float th
   }
 }
 
-__global__ void decode_single_mask_kernel(const float *det_predict, int row_index, int coeff_offset,
-                                          int num_anchors, int channel_dim, bool channel_first,
-                                          const float *proto, int proto_c, int proto_h, int proto_w,
-                                          float px1, float py1, float px2, float py2, int mask_w,
-                                          int mask_h, uint8_t *mask_out) {
+struct GpuSegMaskJob {
+  int ib, row_index, mw, mh;
+  size_t byte_offset;
+  float px1, py1, px2, py2;
+};
+
+__global__ void decode_batch_masks_kernel(const float *det_predict, size_t per_det,
+                                          int coeff_offset, int num_anchors, int channel_dim,
+                                          bool channel_first, const float *proto_base,
+                                          size_t per_proto, int proto_c, int proto_h, int proto_w,
+                                          const GpuSegMaskJob *jobs, uint8_t *mask_out_base) {
+  int job_idx = blockIdx.z;
+  const GpuSegMaskJob job = jobs[job_idx];
   int dx = blockDim.x * blockIdx.x + threadIdx.x;
   int dy = blockDim.y * blockIdx.y + threadIdx.y;
-  if (dx >= mask_w || dy >= mask_h) return;
+  if (dx >= job.mw || dy >= job.mh) return;
 
-  float sx = fminf(fmaxf(px1 + (dx + 0.5f) * (px2 - px1) / mask_w - 0.5f, 0.0f), proto_w - 1.0f);
-  float sy = fminf(fmaxf(py1 + (dy + 0.5f) * (py2 - py1) / mask_h - 0.5f, 0.0f), proto_h - 1.0f);
+  float sx = fminf(fmaxf(job.px1 + (dx + 0.5f) * (job.px2 - job.px1) / job.mw - 0.5f, 0.0f),
+                   proto_w - 1.0f);
+  float sy = fminf(fmaxf(job.py1 + (dy + 0.5f) * (job.py2 - job.py1) / job.mh - 0.5f, 0.0f),
+                   proto_h - 1.0f);
 
   int x0 = static_cast<int>(floorf(sx)), y0 = static_cast<int>(floorf(sy));
   int x1 = min(x0 + 1, proto_w - 1), y1 = min(y0 + 1, proto_h - 1);
   float lx = sx - x0, ly = sy - y0, hx = 1.0f - lx, hy = 1.0f - ly;
   float w00 = hy * hx, w01 = hy * lx, w10 = ly * hx, w11 = ly * lx;
 
+  const float *det_img = det_predict + static_cast<size_t>(job.ib) * per_det;
+  const float *proto = proto_base + static_cast<size_t>(job.ib) * per_proto;
   float sum = 0.0f;
   int proto_area = proto_h * proto_w;
   for (int c = 0; c < proto_c; ++c) {
-    float coeff = read_tensor_3d(det_predict, row_index, coeff_offset + c, num_anchors, channel_dim,
+    float coeff = read_tensor_3d(det_img, job.row_index, coeff_offset + c, num_anchors, channel_dim,
                                  channel_first);
     const float *p = proto + c * proto_area;
     sum += coeff * (w00 * p[y0 * proto_w + x0] + w01 * p[y0 * proto_w + x1] +
                     w10 * p[y1 * proto_w + x0] + w11 * p[y1 * proto_w + x1]);
   }
   int val = static_cast<int>((1.0f / (1.0f + expf(-sum))) * 255.0f + 0.5f);
-  mask_out[dy * mask_w + dx] = static_cast<uint8_t>(min(max(val, 0), 255));
+  mask_out_base[job.byte_offset + dy * job.mw + dx] = static_cast<uint8_t>(min(max(val, 0), 255));
 }
 
 // Standard Ultralytics YOLO-Pose keypoints: K x (x, y, conf)
@@ -533,21 +545,33 @@ __global__ void unletterbox_depth_kernel(const float *depth_pred, int depth_w, i
   dst_depth[oy * src_w + ox] = hy * (hx * v00 + lx * v01) + ly * (hx * v10 + lx * v11);
 }
 
+struct CachedAffineSlot {
+  int src_w = 0;
+  int src_h = 0;
+  int net_w = 0;
+  int net_h = 0;
+  uint8_t *gpu_ptr = nullptr;
+};
+
 void preprocess_single_image(int ibatch, const Image &image, float *input_buffer_gpu, int net_w,
                              int net_h,
                              const std::shared_ptr<trt::Memory<unsigned char>> &preprocess_buffer,
-                             AffineMatrix &affine, cudaStream_t stream) {
+                             CachedAffineSlot &cache, AffineMatrix &affine, cudaStream_t stream) {
   affine.compute(image.width, image.height, net_w, net_h);
   float *input_device = input_buffer_gpu + static_cast<size_t>(ibatch) * net_w * net_h * 3;
   dim3 grid((net_w + 31) / 32, (net_h + 31) / 32), block(32, 32);
 
   if (image.gpu_bgrptr != nullptr) {
     uint8_t *gpu_ws = preprocess_buffer->gpu(kAffineHeaderBytes);
-    uint8_t *cpu_ws = preprocess_buffer->cpu(kAffineHeaderBytes);
-    std::memcpy(cpu_ws + kAffineD2IOffset, affine.d2i, sizeof(affine.d2i));
-    std::memcpy(cpu_ws + kAffineI2DOffset, affine.i2d, sizeof(affine.i2d));
-    yoloCheckRuntime(
-        cudaMemcpyAsync(gpu_ws, cpu_ws, kAffineHeaderBytes, cudaMemcpyHostToDevice, stream));
+    if (cache.gpu_ptr != gpu_ws || cache.src_w != image.width || cache.src_h != image.height ||
+        cache.net_w != net_w || cache.net_h != net_h) {
+      uint8_t *cpu_ws = preprocess_buffer->cpu(kAffineHeaderBytes);
+      std::memcpy(cpu_ws + kAffineD2IOffset, affine.d2i, sizeof(affine.d2i));
+      std::memcpy(cpu_ws + kAffineI2DOffset, affine.i2d, sizeof(affine.i2d));
+      yoloCheckRuntime(
+          cudaMemcpyAsync(gpu_ws, cpu_ws, kAffineHeaderBytes, cudaMemcpyHostToDevice, stream));
+      cache = {image.width, image.height, net_w, net_h, gpu_ws};
+    }
     yoloCheckKernel(warp_affine_bilinear_and_normalize_plane_kernel<<<grid, block, 0, stream>>>(
         static_cast<const uint8_t *>(image.gpu_bgrptr), image.width * 3, image.width, image.height,
         input_device, net_w, net_h, reinterpret_cast<const float *>(gpu_ws + kAffineD2IOffset)));
@@ -560,6 +584,7 @@ void preprocess_single_image(int ibatch, const Image &image, float *input_buffer
     std::memcpy(cpu_ws + kAffineI2DOffset, affine.i2d, sizeof(affine.i2d));
     std::memcpy(cpu_ws + kAffineHeaderBytes, image.bgrptr, size_image);
     yoloCheckRuntime(cudaMemcpyAsync(gpu_ws, cpu_ws, total_bytes, cudaMemcpyHostToDevice, stream));
+    cache = {image.width, image.height, net_w, net_h, gpu_ws};
     yoloCheckKernel(warp_affine_bilinear_and_normalize_plane_kernel<<<grid, block, 0, stream>>>(
         gpu_ws + kAffineHeaderBytes, image.width * 3, image.width, image.height, input_device,
         net_w, net_h, reinterpret_cast<const float *>(gpu_ws + kAffineD2IOffset)));
@@ -582,6 +607,7 @@ class YoloTaskBase : public ITaskInfer {
   bool isdynamic_model_ = false;
 
   std::vector<std::shared_ptr<trt::Memory<unsigned char>>> preprocess_buffers_;
+  std::vector<CachedAffineSlot> affine_caches_;
   trt::Memory<float> input_buffer_;
   trt::Memory<float> output_boxarray_;
 
@@ -679,6 +705,7 @@ class YoloTaskBase : public ITaskInfer {
     input_buffer_.gpu(static_cast<size_t>(infer_batch_size) * input_numel);
     while (static_cast<int>(preprocess_buffers_.size()) < infer_batch_size) {
       preprocess_buffers_.push_back(std::make_shared<trt::Memory<unsigned char>>());
+      affine_caches_.push_back(CachedAffineSlot{});
     }
     return true;
   }
@@ -691,7 +718,7 @@ class YoloTaskBase : public ITaskInfer {
     for (size_t i = 0; i < images.size(); ++i) {
       preprocess_single_image(static_cast<int>(i), images[i], input_buffer_.gpu(),
                               network_input_width_, network_input_height_, preprocess_buffers_[i],
-                              affines[i], stream);
+                              affine_caches_[i], affines[i], stream);
     }
     yoloCheckRuntime(cudaEventRecord(ev_pre_, stream));
     if (!trt_->forward(bindings, stream)) {
@@ -840,6 +867,7 @@ class SegmentTask : public YoloTaskBase {
   int proto_c_ = 0, proto_h_ = 0, proto_w_ = 0, num_classes_ = 0, coeff_offset_ = 0;
   trt::Memory<float> det_predict_, proto_predict_;
   trt::Memory<uint8_t> mask_buffer_;
+  trt::Memory<GpuSegMaskJob> mask_jobs_buffer_;
 
   bool update_dims(const std::vector<int> &det_dims, const std::vector<int> &proto_dims,
                    bool require_positive) {
@@ -962,16 +990,27 @@ class SegmentTask : public YoloTaskBase {
 
     float cpu_ms = 0.0f;
     if (!mask_jobs.empty() && total_mask_bytes > 0) {
+      const size_t num_jobs = mask_jobs.size();
       uint8_t *mask_gpu = mask_buffer_.gpu(total_mask_bytes);
       uint8_t *mask_cpu = mask_buffer_.cpu(total_mask_bytes);
-      for (const auto &job : mask_jobs) {
-        dim3 mgrid((job.mw + 15) / 16, (job.mh + 15) / 16), mblock(16, 16);
-        yoloCheckKernel(decode_single_mask_kernel<<<mgrid, mblock, 0, stream_>>>(
-            det_predict_.gpu() + job.ib * per_det, job.row_index, coeff_offset_,
-            det_layout_.num_anchors, det_layout_.channel_dim, det_layout_.channel_first,
-            proto_predict_.gpu() + job.ib * per_proto, proto_c_, proto_h_, proto_w_, job.px1,
-            job.py1, job.px2, job.py2, job.mw, job.mh, mask_gpu + job.byte_offset));
+      GpuSegMaskJob *jobs_cpu = mask_jobs_buffer_.cpu(num_jobs);
+      GpuSegMaskJob *jobs_gpu = mask_jobs_buffer_.gpu(num_jobs);
+      int max_mw = 1, max_mh = 1;
+      for (size_t j = 0; j < num_jobs; ++j) {
+        const auto &job = mask_jobs[j];
+        jobs_cpu[j] = {job.ib, job.row_index, job.mw, job.mh,
+                       job.byte_offset, job.px1, job.py1, job.px2, job.py2};
+        if (job.mw > max_mw) max_mw = job.mw;
+        if (job.mh > max_mh) max_mh = job.mh;
       }
+      yoloCheckRuntime(cudaMemcpyAsync(jobs_gpu, jobs_cpu, num_jobs * sizeof(GpuSegMaskJob),
+                                       cudaMemcpyHostToDevice, stream_));
+      dim3 mgrid((max_mw + 15) / 16, (max_mh + 15) / 16, static_cast<unsigned int>(num_jobs));
+      dim3 mblock(16, 16);
+      yoloCheckKernel(decode_batch_masks_kernel<<<mgrid, mblock, 0, stream_>>>(
+          det_predict_.gpu(), per_det, coeff_offset_, det_layout_.num_anchors,
+          det_layout_.channel_dim, det_layout_.channel_first, proto_predict_.gpu(), per_proto,
+          proto_c_, proto_h_, proto_w_, jobs_gpu, mask_gpu));
       yoloCheckRuntime(
           cudaMemcpyAsync(mask_cpu, mask_gpu, total_mask_bytes, cudaMemcpyDeviceToHost, stream_));
       yoloCheckRuntime(cudaEventRecord(ev_post_, stream_));
@@ -1784,138 +1823,133 @@ static __global__ void depth_tiles_to_turbo_grid_kernel(const float *depth_tiles
 
 class GpuJpegDecoderImpl : public IGpuJpegDecoder {
  public:
-  explicit GpuJpegDecoderImpl(int max_batch) {
-    if (nvjpegCreateSimple(&handle_) != NVJPEG_STATUS_SUCCESS) {
-      handle_ = nullptr;
-      return;
-    }
-    if (nvjpegJpegStateCreate(handle_, &state_) != NVJPEG_STATUS_SUCCESS) {
-      nvjpegDestroy(handle_);
-      handle_ = nullptr;
-      state_ = nullptr;
-      return;
-    }
-    int reserve_n = max_batch > 0 ? max_batch : 6;
-    gpu_buffers_.reserve(reserve_n);
-    for (int i = 0; i < reserve_n; ++i) {
-      gpu_buffers_.push_back(std::make_unique<trt::Memory<uint8_t>>());
+  struct JpegLane {
+    nvjpegHandle_t handle = nullptr;
+    nvjpegJpegState_t state = nullptr;
+    cudaStream_t stream = nullptr;
+    std::vector<std::unique_ptr<trt::Memory<uint8_t>>> bufs;
+  };
+
+  GpuJpegDecoderImpl(int max_batch, int num_buffers) {
+    const int n_lanes = max_batch > 0 ? max_batch : 6;
+    num_buffers_ = num_buffers > 0 ? num_buffers : 1;
+    int least_prio = 0, greatest_prio = 0;
+    cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio);
+    lanes_.resize(n_lanes);
+    for (int i = 0; i < n_lanes; ++i) {
+      auto &lane = lanes_[i];
+      if (nvjpegCreateSimple(&lane.handle) != NVJPEG_STATUS_SUCCESS) {
+        cleanup();
+        return;
+      }
+      if (nvjpegJpegStateCreate(lane.handle, &lane.state) != NVJPEG_STATUS_SUCCESS) {
+        cleanup();
+        return;
+      }
+      if (cudaStreamCreateWithPriority(&lane.stream, cudaStreamNonBlocking, greatest_prio) !=
+          cudaSuccess) {
+        cleanup();
+        return;
+      }
+      lane.bufs.reserve(num_buffers_);
+      for (int b = 0; b < num_buffers_; ++b) {
+        lane.bufs.push_back(std::make_unique<trt::Memory<uint8_t>>());
+      }
     }
     valid_ = true;
   }
 
-  ~GpuJpegDecoderImpl() override {
-    gpu_buffers_.clear();
-    if (state_ != nullptr) {
-      nvjpegJpegStateDestroy(state_);
-      state_ = nullptr;
-    }
-    if (handle_ != nullptr) {
-      nvjpegDestroy(handle_);
-      handle_ = nullptr;
-    }
-  }
+  ~GpuJpegDecoderImpl() override { cleanup(); }
 
   bool is_valid() const { return valid_; }
+
+  int num_buffers() const override { return num_buffers_; }
+
+  bool decode_camera(int buf_idx, int cam_idx, const uint8_t *bitstream, size_t length,
+                     DecodedGpuImage &out_image) override {
+    if (!valid_ || buf_idx < 0 || buf_idx >= num_buffers_ || cam_idx < 0 ||
+        cam_idx >= static_cast<int>(lanes_.size())) {
+      return false;
+    }
+    if (!bitstream || length < 2 || bitstream[0] != 0xFF || bitstream[1] != 0xD8) {
+      return false;
+    }
+
+    auto &lane = lanes_[cam_idx];
+    int n_comp = 0;
+    nvjpegChromaSubsampling_t css = NVJPEG_CSS_UNKNOWN;
+    int widths[NVJPEG_MAX_COMPONENT] = {0};
+    int heights[NVJPEG_MAX_COMPONENT] = {0};
+    if (nvjpegGetImageInfo(lane.handle, bitstream, length, &n_comp, &css, widths, heights) !=
+        NVJPEG_STATUS_SUCCESS) {
+      return false;
+    }
+    if (n_comp < 1 || widths[0] <= 0 || heights[0] <= 0 || css == NVJPEG_CSS_UNKNOWN) {
+      return false;
+    }
+
+    const int w = widths[0];
+    const int h = heights[0];
+    const size_t nbytes = static_cast<size_t>(w) * h * 3;
+    uint8_t *gpu_ptr = lane.bufs[buf_idx]->gpu(nbytes);
+
+    nvjpegImage_t nv_out;
+    std::memset(&nv_out, 0, sizeof(nvjpegImage_t));
+    nv_out.channel[0] = gpu_ptr;
+    nv_out.pitch[0] = static_cast<size_t>(w) * 3;
+
+    if (nvjpegDecode(lane.handle, lane.state, bitstream, length, NVJPEG_OUTPUT_BGRI, &nv_out,
+                     lane.stream) != NVJPEG_STATUS_SUCCESS) {
+      return false;
+    }
+    if (cudaStreamSynchronize(lane.stream) != cudaSuccess) {
+      return false;
+    }
+
+    out_image.gpu_bgr = gpu_ptr;
+    out_image.width = w;
+    out_image.height = h;
+    return true;
+  }
 
   bool decode_batch(const std::vector<const uint8_t *> &bitstreams,
                     const std::vector<size_t> &lengths, std::vector<DecodedGpuImage> &out_images,
                     void *stream = nullptr) override {
+    (void)stream;
     if (!valid_ || bitstreams.empty() || bitstreams.size() != lengths.size()) return false;
-
     const int batch_size = static_cast<int>(bitstreams.size());
-    while (static_cast<int>(gpu_buffers_.size()) < batch_size) {
-      gpu_buffers_.push_back(std::make_unique<trt::Memory<uint8_t>>());
-    }
-
-    std::vector<nvjpegImage_t> nv_out(batch_size);
-    std::vector<int> img_w(batch_size, 0);
-    std::vector<int> img_h(batch_size, 0);
-    int max_w = 0, max_h = 0;
-    nvjpegChromaSubsampling_t first_css = NVJPEG_CSS_UNKNOWN;
-    bool uniform_css = true;
-
-    for (int i = 0; i < batch_size; ++i) {
-      const uint8_t *bs = bitstreams[i];
-      size_t len = lengths[i];
-      if (!bs || len < 2 || bs[0] != 0xFF || bs[1] != 0xD8) return false;
-
-      int n_comp = 0;
-      nvjpegChromaSubsampling_t css = NVJPEG_CSS_UNKNOWN;
-      int widths[NVJPEG_MAX_COMPONENT] = {0};
-      int heights[NVJPEG_MAX_COMPONENT] = {0};
-      if (nvjpegGetImageInfo(handle_, bs, len, &n_comp, &css, widths, heights) !=
-          NVJPEG_STATUS_SUCCESS) {
-        return false;
-      }
-      if (n_comp < 1 || widths[0] <= 0 || heights[0] <= 0 || css == NVJPEG_CSS_UNKNOWN) {
-        return false;
-      }
-      if (i == 0) {
-        first_css = css;
-      } else if (css != first_css) {
-        uniform_css = false;
-      }
-      img_w[i] = widths[0];
-      img_h[i] = heights[0];
-      if (img_w[i] > max_w) max_w = img_w[i];
-      if (img_h[i] > max_h) max_h = img_h[i];
-
-      size_t nbytes = static_cast<size_t>(img_w[i]) * img_h[i] * 3;
-      uint8_t *gpu_ptr = gpu_buffers_[i]->gpu(nbytes);
-      std::memset(&nv_out[i], 0, sizeof(nvjpegImage_t));
-      nv_out[i].channel[0] = gpu_ptr;
-      nv_out[i].pitch[0] = static_cast<size_t>(img_w[i]) * 3;
-    }
-
-    if (initialized_batch_ != batch_size) {
-      if (nvjpegDecodeBatchedInitialize(handle_, state_, batch_size, batch_size,
-                                        NVJPEG_OUTPUT_BGRI) != NVJPEG_STATUS_SUCCESS) {
-        initialized_batch_ = 0;
-        return false;
-      }
-      initialized_batch_ = batch_size;
-      prealloc_w_ = 0;
-      prealloc_h_ = 0;
-      prealloc_css_ = NVJPEG_CSS_UNKNOWN;
-    }
-
-    if (uniform_css &&
-        (max_w > prealloc_w_ || max_h > prealloc_h_ || first_css != prealloc_css_)) {
-      nvjpegDecodeBatchedPreAllocate(handle_, state_, batch_size, max_w, max_h, first_css,
-                                     NVJPEG_OUTPUT_BGRI);
-      prealloc_w_ = max_w;
-      prealloc_h_ = max_h;
-      prealloc_css_ = first_css;
-    }
-
-    cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
-    if (nvjpegDecodeBatched(handle_, state_, bitstreams.data(), lengths.data(), nv_out.data(),
-                            cuda_stream) != NVJPEG_STATUS_SUCCESS) {
-      initialized_batch_ = 0;
-      return false;
-    }
-    if (cudaStreamSynchronize(cuda_stream) != cudaSuccess) {
-      initialized_batch_ = 0;
-      return false;
-    }
+    if (batch_size > static_cast<int>(lanes_.size())) return false;
 
     out_images.resize(batch_size);
     for (int i = 0; i < batch_size; ++i) {
-      out_images[i].gpu_bgr = nv_out[i].channel[0];
-      out_images[i].width = img_w[i];
-      out_images[i].height = img_h[i];
+      if (!decode_camera(0, i, bitstreams[i], lengths[i], out_images[i])) return false;
     }
     return true;
   }
 
  private:
-  nvjpegHandle_t handle_ = nullptr;
-  nvjpegJpegState_t state_ = nullptr;
-  std::vector<std::unique_ptr<trt::Memory<uint8_t>>> gpu_buffers_;
-  int initialized_batch_ = 0;
-  int prealloc_w_ = 0;
-  int prealloc_h_ = 0;
-  nvjpegChromaSubsampling_t prealloc_css_ = NVJPEG_CSS_UNKNOWN;
+  void cleanup() {
+    for (auto &lane : lanes_) {
+      lane.bufs.clear();
+      if (lane.stream != nullptr) {
+        cudaStreamDestroy(lane.stream);
+        lane.stream = nullptr;
+      }
+      if (lane.state != nullptr) {
+        nvjpegJpegStateDestroy(lane.state);
+        lane.state = nullptr;
+      }
+      if (lane.handle != nullptr) {
+        nvjpegDestroy(lane.handle);
+        lane.handle = nullptr;
+      }
+    }
+    lanes_.clear();
+    valid_ = false;
+  }
+
+  std::vector<JpegLane> lanes_;
+  int num_buffers_ = 1;
   bool valid_ = false;
 };
 
@@ -2127,8 +2161,8 @@ class GpuGridRendererImpl : public IGpuGridRenderer {
 
 }  // namespace
 
-std::shared_ptr<IGpuJpegDecoder> create_gpu_jpeg_decoder(int max_batch) {
-  auto dec = std::make_shared<GpuJpegDecoderImpl>(max_batch);
+std::shared_ptr<IGpuJpegDecoder> create_gpu_jpeg_decoder(int max_batch, int num_buffers) {
+  auto dec = std::make_shared<GpuJpegDecoderImpl>(max_batch, num_buffers);
   return dec->is_valid() ? dec : nullptr;
 }
 

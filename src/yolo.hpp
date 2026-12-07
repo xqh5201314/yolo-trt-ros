@@ -140,7 +140,17 @@ struct DecodedGpuImage {
 class IGpuJpegDecoder {
  public:
   virtual ~IGpuJpegDecoder() = default;
-  // Decodes a batch of compressed JPEG bitstreams directly to device BGR8 buffers.
+
+  // Number of independent ring-buffer slots (for overlapping decode with inference).
+  virtual int num_buffers() const = 0;
+
+  // Thread-safe single-camera GPU JPEG decode into (buf_idx, cam_idx) slot.
+  // Each cam_idx owns an independent nvJPEG handle/state/CUDA stream, so callers may invoke
+  // decode_camera() concurrently across cam_idx = 0..max_batch-1 from parallel CPU threads.
+  virtual bool decode_camera(int buf_idx, int cam_idx, const uint8_t *bitstream, size_t length,
+                             DecodedGpuImage &out_image) = 0;
+
+  // Decodes a batch of compressed JPEG bitstreams directly to device BGR8 buffers (slot 0).
   // Returns false if any bitstream is unsupported (caller may fall back to CPU decode).
   virtual bool decode_batch(const std::vector<const uint8_t *> &bitstreams,
                             const std::vector<size_t> &lengths,
@@ -148,7 +158,7 @@ class IGpuJpegDecoder {
                             void *stream = nullptr) = 0;
 };
 
-std::shared_ptr<IGpuJpegDecoder> create_gpu_jpeg_decoder(int max_batch = 6);
+std::shared_ptr<IGpuJpegDecoder> create_gpu_jpeg_decoder(int max_batch = 6, int num_buffers = 1);
 
 struct GridMaskOverlay {
   int cam_index = 0;

@@ -20,11 +20,11 @@
   - **旋转目标框 (OBB)**：`YOLOv8-OBB`、`YOLOv11-OBB`、`YOLO26-OBB`
   - **深度估计 (Depth)**：`YOLO26-Depth`（米制单目深度）
 - **全流程 CUDA 加速（[`src/yolo.cu`](src/yolo.cu)）**：
-  - **`nvJPEG` GPU 6 路批量解码**：通过 `yolo::create_gpu_jpeg_decoder()` 将 6 路压缩 JPEG 直接解码到显存 BGR8（支持非 JPEG 自动回退 CPU），免除 CPU 解码与 H2D 上传。
-  - **单核融合预处理**：Letterbox 仿射变换 + 双线性插值 + BGR→RGB + 归一化 + HWC→CHW 融合在单一 GPU Kernel 内完成。
+  - **6 通道并行 `nvJPEG` GPU 直接解码（三缓冲显存槽）**：通过 `yolo::create_gpu_jpeg_decoder(6, 3)` 为 6 路相机分配独立高优先级 `(nvjpegHandle, nvjpegJpegState, cudaStream)` 通道，支持 6 线程无锁并行解码直出显存 BGR8（支持非 JPEG 自动回退，亦可通过 `use_nvjpeg: false` 切换 6 线程 CPU 解码 + Copy Engine DMA 上传）。
+  - **单核融合预处理 & 仿射矩阵缓存**：Letterbox 仿射变换 + 双线性插值 + BGR→RGB + 归一化 + HWC→CHW 融合在单一 GPU Kernel 内完成，固定分辨率下自动跳过冗余仿射矩阵 H2D 拷贝。
   - **多模型共享显存输入**：通过 `yolo::Image::from_gpu(...)` 让 6 路原图仅执行 **1 次** 显存生成/上传，N 个并发模型直接复用同一份显存原图。
   - **输出布局自动识别**：原生未转置 `[B, C, N]` 与转置后 `[B, N, C]` 均零配置自动识别推理。
-  - **Segment 双输出按张量秩自动绑定**：自动区分 3D `det` + 4D `proto`，屏蔽 TRT 8 与 TRT 10 输出绑定顺序相反的差异；GPU ROI 掩码解码大幅节省显存与算力。
+  - **Segment 双输出按张量秩自动绑定 & 单核批量掩码解码**：自动区分 3D `det` + 4D `proto`，屏蔽 TRT 8 与 TRT 10 输出绑定顺序相反的差异；使用单次 3D 核函数 `decode_batch_masks_kernel` 并发解码全部实例 ROI 掩码。
   - **GPU 并行 NMS**：内置 AABB FastNMS 与无分支高斯协方差 ProbIoU 旋转 NMS。
   - **Depth GPU 双线性反 Letterbox 还原 & 懒拷贝**：裁除灰边并无畸变还原原始分辨率米制深度图（对比 PyTorch 参考均值误差 `< 0.01 m`）；支持 `ModelConfig::depth_host_copy = false` 将原始深度保留在显存，仅当订阅 `depth_raw` 时懒拷贝到 CPU。
   - **GPU 6 路 3×2 拼图 / Segment 掩码混合 / Depth Turbo LUT 伪彩渲染**：通过 `yolo::create_gpu_grid_renderer()` 直接在 GPU 完成 6 路区域缩略拼图、Segment 掩码融合、每路深度 Min/Max 归一化与常量内存 Turbo LUT 着色，仅回传紧凑拼图（`960×810`）给 CPU 绘制细框/骨架/标签。
@@ -113,7 +113,9 @@ bool cg_active = infer->cuda_graph_active();         // 确认 CUDA Graph 已捕
   - `<depth_raw_topic_prefix>_{1..6}`（`sensor_msgs/Image`，`32FC1` 原始米制深度图）
   - `combined_result_{1..6}`（`sensor_msgs/Image`，`bgr8`，默认 `combine_overlay: true` 统一叠加 1~4 个非深度任务；单非深度任务时零拷贝复用原图消息）
   - `combined_grid` / `depth_grid`（`sensor_msgs/Image`，`bgr8`，`960×810` 6 路 3×2 拼接总览图，左侧叠加 4 任务、右侧 Turbo 伪彩深度，适配 RViz 左右分屏实时监控）
-- **配置模式**：统一通过 YAML `models:` 列表配置 **1 个或多个** 并发模型（支持每模型独立配置 `use_cuda_graph`、`confidence_threshold`、`nms_threshold` 等）；内置 `[6-Cam Perf]` 分阶段耗时统计（解码 / 上传 / 推理 / 渲染发布 / 实时 FPS）；可视化类别名与骨架通过 ROS 参数（`coco_labels` / `dota_labels` / `coco_skeleton` 或每模型 `labels` / `skeleton`）配置，源码中零硬编码标签表与本机路径。
+- **三阶段三缓冲异步流水线 & 配置模式**：
+  - `Stage 1（按需 1 帧预解码，6 线程并行 nvJPEGx6 / CPUx6）` ⇄ `Stage 2（5 模型独立流并发推理 + ~1.2ms GPU 拼图/深度伪彩）` ⇄ `Stage 3（CPU 细框/骨架/标签绘制 + ROS 发布）`，超载丢帧前置在解码之前零 GPU 浪费；
+  - 统一通过 YAML `models:` 列表配置 **1 个或多个** 并发模型（支持 `use_nvjpeg`、`use_cuda_graph`、`confidence_threshold`、`nms_threshold` 等）；内置 `[6-Cam Perf]` 分阶段耗时统计；可视化类别名与骨架通过 ROS 参数配置，源码中零硬编码标签表与本机路径。
 
 ---
 
@@ -145,8 +147,15 @@ bool cg_active = infer->cuda_graph_active();         // 确认 CUDA Graph 已捕
 | **Detect** | `yolov12s` | `3.914 → 3.573` (`5.062 → 4.612`) | **-8.7%** | `4.216 → 4.065` (`4.865 → 4.655`) | **-3.6%** |
 | **Detect** | `yolov13s` | `4.165 → 4.040` (`4.861 → 4.449`) | **-3.0%** | `5.635 → 5.098` (`6.299 → 6.118`) | **-9.5%** |
 
-### ROS 1 6 路自动驾驶实测验证
+### ROS 1 6 路自动驾驶实测验证（nuScenes v1.0-mini，6 × `1600×900`）
 
-已通过真实开源 **nuScenes v1.0-mini 6 路环视相机（`1600×900`）ROS 1 Bag** 验证全链路：
-- TRT 8 / TRT 10 单模型 6 路环视稳定收发与 `frame_id` 完整保留；
-- TRT 10 五大任务并发模式同时发布 **42 路 ROS 话题**（五大任务可视化 + `32FC1` 原始米制深度 + `combined_result_1..6` 多任务叠加输出），端到端回归全部通过。
+已通过真实开源 **nuScenes v1.0-mini 6 路环视相机（`1600×900`）ROS 1 Bag** 验证 TRT 8.6.1.6 与 TRT 10.10.0.31 全链路：
+- TRT 8 / TRT 10 单模型与 5 模型并发全量 42 路 ROS 话题（含 `32FC1` 原始米制深度懒拷贝）端到端回归全部通过，`depth_raw` 均值误差 `0.00 m`。
+- **5 模型并发（Detect + Segment + Pose + OBB + Depth）× 6 路 `1600×900` 极限吞吐演进（RTX 4060 Laptop 55W，`2.5x` 压测）**：
+
+| 优化阶段 | 解码 / 上传 | 5 模型推理 | 可视化拼图 | 实测帧率（峰值 / 容量） |
+| :--- | :---: | :---: | :---: | :---: |
+| 初版（`Debug -O0` + 全话题无条件渲染） | CPU 串行 | `~75 ms` | `~220 ms` | `~2.9 fps` |
+| `Release -O3` + 按需订阅渲染 + SIMD 深度着色 | `38 + 2.5 ms` | `~72 ms` | `~52 ms` | `~6.2 fps`（**2.1×**） |
+| `nvJPEG` + GPU 拼图/掩码/Turbo LUT + 深度懒拷贝 | `13 + 0.0 ms` | `~62 ms` | `~3.2 ms` | `~13.0 fps`（**4.5×**，跑满 11.5 Hz 原始 bag） |
+| **6 通道并行解码 + 三阶段三缓冲异步流水线** | `3.8~10 ms`（重叠隐藏） | `56~63 ms` | GPU `1.2ms` + CPU `1.7ms`（重叠隐藏） | **持续 `14.4 ~ 15.4 fps`，峰值 `16.1 fps`（约 5.3×）** |
