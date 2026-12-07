@@ -31,14 +31,25 @@ enum class TaskType : int {
 struct Image {
   const void *bgrptr = nullptr;
   int width = 0, height = 0;
-  const void *gpu_bgrptr = nullptr;  // Optional pre-uploaded GPU BGR8 pointer for multi-model sharing
+  const void *gpu_bgrptr = nullptr;      // Optional pre-uploaded GPU BGR8 pointer for multi-model sharing
+  const void *gpu_tensor_ptr = nullptr;  // Optional pre-built NCHW planar input slice (FP32 or FP16)
 
   Image() = default;
-  Image(const void *bgrptr, int width, int height, const void *gpu_bgrptr = nullptr)
-      : bgrptr(bgrptr), width(width), height(height), gpu_bgrptr(gpu_bgrptr) {}
+  Image(const void *bgrptr, int width, int height, const void *gpu_bgrptr = nullptr,
+        const void *gpu_tensor_ptr = nullptr)
+      : bgrptr(bgrptr),
+        width(width),
+        height(height),
+        gpu_bgrptr(gpu_bgrptr),
+        gpu_tensor_ptr(gpu_tensor_ptr) {}
 
   static Image from_gpu(const void *gpu_bgrptr, int width, int height) {
-    return Image(nullptr, width, height, gpu_bgrptr);
+    return Image(nullptr, width, height, gpu_bgrptr, nullptr);
+  }
+
+  static Image from_gpu_tensor(const void *gpu_tensor_ptr, int width, int height,
+                               const void *gpu_bgrptr = nullptr) {
+    return Image(nullptr, width, height, gpu_bgrptr, gpu_tensor_ptr);
   }
 };
 
@@ -106,9 +117,17 @@ class ITaskInfer {
                                             void *stream = nullptr) = 0;
   virtual InferTiming last_timing() const { return InferTiming{}; }
   virtual bool cuda_graph_active() const { return false; }
+  virtual int input_width() const { return 0; }
+  virtual int input_height() const { return 0; }
+  virtual bool input_is_fp16() const { return false; }
 };
 
 std::shared_ptr<ITaskInfer> load(const ModelConfig &config);
+
+// Runs the Ultralytics fused Letterbox preprocess kernel once for a batch of GPU BGR8 images,
+// writing a contiguous [B, 3, net_h, net_w] planar tensor (FP32 or FP16) into out_gpu_tensor.
+bool preprocess_batch_gpu(const std::vector<Image> &images, int net_w, int net_h,
+                          bool output_fp16, void *out_gpu_tensor, void *stream = nullptr);
 
 // Strict Ultralytics YOLO model x task matrix:
 //   Detect  : YOLOv3, YOLOv5, YOLOv8, YOLOv10, YOLO11, YOLOv12, YOLOv13, YOLO26

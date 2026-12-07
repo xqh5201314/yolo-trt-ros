@@ -81,6 +81,11 @@ class Infer {
  public:
   virtual bool forward(const std::vector<void *> &bindings, void *stream = nullptr,
                        void *input_consum_event = nullptr) = 0;
+  // Direct TensorRT enqueue bypassing Infer's internal CUDA Graph cache (for outer E2E graph capture).
+  virtual bool forward_direct(const std::vector<void *> &bindings, void *stream = nullptr,
+                              void *input_consum_event = nullptr) {
+    return forward(bindings, stream, input_consum_event);
+  }
   virtual int index(const std::string &name) = 0;
   virtual std::vector<int> run_dims(const std::string &name) = 0;
   virtual std::vector<int> run_dims(int ibinding) = 0;

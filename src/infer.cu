@@ -556,6 +556,16 @@ class InferImpl : public Infer {
     return iter->second;
   }
 
+  virtual bool forward_direct(const std::vector<void *> &bindings, void *stream,
+                              void *input_consum_event) override {
+    if (bindings.size() != tensor_names_.size()) {
+      INFO("Invalid number of TensorRT buffers: got %zu, expected %zu.", bindings.size(),
+           tensor_names_.size());
+      return false;
+    }
+    return enqueue_direct(bindings, static_cast<cudaStream_t>(stream), input_consum_event);
+  }
+
   virtual bool forward(const std::vector<void *> &bindings, void *stream,
                        void *input_consum_event) override {
     if (bindings.size() != tensor_names_.size()) {

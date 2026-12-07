@@ -1,5 +1,6 @@
 #include "yolo.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <nvjpeg.h>
 
@@ -149,13 +150,44 @@ __device__ inline float read_tensor_3d(const float *predict, int pos, int ch, in
 // 2. CUDA Kernels (Preprocess, Decode, NMS, Mask, Keypoint, Depth)
 // ============================================================================
 
-// Standard Ultralytics YOLO Letterbox: bilinear + pad 114 + BGR->RGB + /255 + HWC->CHW
-__global__ void warp_affine_bilinear_and_normalize_plane_kernel(
-    const uint8_t *src, int src_line_size, int src_width, int src_height, float *dst,
-    int dst_width, int dst_height, const float *d2i) {
+constexpr int kMaxGraphBatch = 16;
+
+struct BatchPreprocArgs {
+  const uint8_t *ptrs[kMaxGraphBatch];
+  int src_w[kMaxGraphBatch];
+  int src_h[kMaxGraphBatch];
+  float d2i[kMaxGraphBatch][6];
+  int count;
+};
+
+template <typename OutT>
+__device__ __forceinline__ OutT cast_norm_pixel(float v);
+
+template <>
+__device__ __forceinline__ float cast_norm_pixel<float>(float v) {
+  return v;
+}
+
+template <>
+__device__ __forceinline__ __half cast_norm_pixel<__half>(float v) {
+  return __float2half(v);
+}
+
+// Standard Ultralytics YOLO Letterbox (Batched 3D, FP32 or FP16 output):
+// bilinear + pad 114 + BGR->RGB + /255 + HWC->CHW
+template <typename OutT>
+__global__ void warp_affine_batch_kernel(BatchPreprocArgs args, OutT *dst_base, int dst_width,
+                                         int dst_height) {
   int dx = blockDim.x * blockIdx.x + threadIdx.x;
   int dy = blockDim.y * blockIdx.y + threadIdx.y;
-  if (dx >= dst_width || dy >= dst_height) return;
+  int ib = blockIdx.z;
+  if (ib >= args.count || dx >= dst_width || dy >= dst_height) return;
+
+  const uint8_t *src = args.ptrs[ib];
+  const int src_width = args.src_w[ib];
+  const int src_height = args.src_h[ib];
+  const int src_line_size = src_width * 3;
+  const float *d2i = args.d2i[ib];
 
   constexpr uint8_t kPad = 114;
   constexpr float kInv255 = 1.0f / 255.0f;
@@ -188,11 +220,18 @@ __global__ void warp_affine_bilinear_and_normalize_plane_kernel(
     c2 = floorf(w1 * v1[2] + w2 * v2[2] + w3 * v3[2] + w4 * v4[2] + 0.5f);
   }
 
-  int area = dst_width * dst_height;
-  float *pdst = dst + dy * dst_width + dx;
-  pdst[0] = c2 * kInv255;         // R
-  pdst[area] = c1 * kInv255;      // G
-  pdst[area * 2] = c0 * kInv255;  // B
+  const size_t area = static_cast<size_t>(dst_width) * dst_height;
+  OutT *pdst = dst_base + static_cast<size_t>(ib) * area * 3 + dy * dst_width + dx;
+  pdst[0] = cast_norm_pixel<OutT>(c2 * kInv255);         // R
+  pdst[area] = cast_norm_pixel<OutT>(c1 * kInv255);      // G
+  pdst[area * 2] = cast_norm_pixel<OutT>(c0 * kInv255);  // B
+}
+
+__global__ void reset_boxarray_counts_kernel(float *boxarray_base, size_t stride, int num_image) {
+  int ib = blockDim.x * blockIdx.x + threadIdx.x;
+  if (ib < num_image) {
+    boxarray_base[static_cast<size_t>(ib) * stride] = 0.0f;
+  }
 }
 
 // V3 / V5 Detect: [cx, cy, w, h, obj, cls_0..cls_{nc-1}]
@@ -519,13 +558,29 @@ __global__ void decode_obb_e2e_kernel(const float *predict, int num_anchors, int
   pout[7] = angle;
 }
 
-// Standard Ultralytics YOLO26-Depth: bilinear unletterbox from [H_net, W_net] back to [src_h, src_w]
-__global__ void unletterbox_depth_kernel(const float *depth_pred, int depth_w, int depth_h,
-                                         int net_w, int net_h, const float *i2d, float *dst_depth,
-                                         int src_w, int src_h) {
+struct BatchDepthArgs {
+  int src_w[kMaxGraphBatch];
+  int src_h[kMaxGraphBatch];
+  size_t out_offsets[kMaxGraphBatch];
+  float i2d[kMaxGraphBatch][6];
+  int count;
+};
+
+// Standard Ultralytics YOLO26-Depth (Batched 3D): bilinear unletterbox from [H_net, W_net] to [src_h, src_w]
+__global__ void unletterbox_depth_batch_kernel(const float *depth_pred_base, size_t per_pred,
+                                               int depth_w, int depth_h, int net_w, int net_h,
+                                               BatchDepthArgs args, float *dst_depth_base) {
   int ox = blockDim.x * blockIdx.x + threadIdx.x;
   int oy = blockDim.y * blockIdx.y + threadIdx.y;
+  int ib = blockIdx.z;
+  if (ib >= args.count) return;
+  const int src_w = args.src_w[ib];
+  const int src_h = args.src_h[ib];
   if (ox >= src_w || oy >= src_h) return;
+
+  const float *i2d = args.i2d[ib];
+  const float *depth_pred = depth_pred_base + static_cast<size_t>(ib) * per_pred;
+  float *dst_depth = dst_depth_base + args.out_offsets[ib];
 
   float net_x = i2d[0] * ox + i2d[1] * oy + i2d[2];
   float net_y = i2d[3] * ox + i2d[4] * oy + i2d[5];
@@ -553,50 +608,69 @@ struct CachedAffineSlot {
   uint8_t *gpu_ptr = nullptr;
 };
 
-void preprocess_single_image(int ibatch, const Image &image, float *input_buffer_gpu, int net_w,
-                             int net_h,
-                             const std::shared_ptr<trt::Memory<unsigned char>> &preprocess_buffer,
-                             CachedAffineSlot &cache, AffineMatrix &affine, cudaStream_t stream) {
-  affine.compute(image.width, image.height, net_w, net_h);
-  float *input_device = input_buffer_gpu + static_cast<size_t>(ibatch) * net_w * net_h * 3;
-  dim3 grid((net_w + 31) / 32, (net_h + 31) / 32), block(32, 32);
+void launch_warp_affine_batch(const std::vector<const uint8_t *> &src_gpu_ptrs,
+                              const std::vector<Image> &images,
+                              const std::vector<AffineMatrix> &affines, void *dst_tensor_gpu,
+                              int net_w, int net_h, bool output_fp16, cudaStream_t stream) {
+  const int total = static_cast<int>(images.size());
+  const size_t per_img_elems = static_cast<size_t>(net_w) * net_h * 3;
+  dim3 block(32, 32);
 
-  if (image.gpu_bgrptr != nullptr) {
-    uint8_t *gpu_ws = preprocess_buffer->gpu(kAffineHeaderBytes);
-    if (cache.gpu_ptr != gpu_ws || cache.src_w != image.width || cache.src_h != image.height ||
-        cache.net_w != net_w || cache.net_h != net_h) {
-      uint8_t *cpu_ws = preprocess_buffer->cpu(kAffineHeaderBytes);
-      std::memcpy(cpu_ws + kAffineD2IOffset, affine.d2i, sizeof(affine.d2i));
-      std::memcpy(cpu_ws + kAffineI2DOffset, affine.i2d, sizeof(affine.i2d));
-      yoloCheckRuntime(
-          cudaMemcpyAsync(gpu_ws, cpu_ws, kAffineHeaderBytes, cudaMemcpyHostToDevice, stream));
-      cache = {image.width, image.height, net_w, net_h, gpu_ws};
+  for (int base = 0; base < total; base += kMaxGraphBatch) {
+    const int chunk = host_min(kMaxGraphBatch, total - base);
+    BatchPreprocArgs args{};
+    args.count = chunk;
+    for (int i = 0; i < chunk; ++i) {
+      int idx = base + i;
+      args.ptrs[i] = src_gpu_ptrs[idx];
+      args.src_w[i] = images[idx].width;
+      args.src_h[i] = images[idx].height;
+      std::memcpy(args.d2i[i], affines[idx].d2i, sizeof(args.d2i[i]));
     }
-    yoloCheckKernel(warp_affine_bilinear_and_normalize_plane_kernel<<<grid, block, 0, stream>>>(
-        static_cast<const uint8_t *>(image.gpu_bgrptr), image.width * 3, image.width, image.height,
-        input_device, net_w, net_h, reinterpret_cast<const float *>(gpu_ws + kAffineD2IOffset)));
-  } else {
-    const size_t size_image = static_cast<size_t>(image.width) * image.height * 3;
-    const size_t total_bytes = kAffineHeaderBytes + size_image;
-    uint8_t *gpu_ws = preprocess_buffer->gpu(total_bytes);
-    uint8_t *cpu_ws = preprocess_buffer->cpu(total_bytes);
-    std::memcpy(cpu_ws + kAffineD2IOffset, affine.d2i, sizeof(affine.d2i));
-    std::memcpy(cpu_ws + kAffineI2DOffset, affine.i2d, sizeof(affine.i2d));
-    std::memcpy(cpu_ws + kAffineHeaderBytes, image.bgrptr, size_image);
-    yoloCheckRuntime(cudaMemcpyAsync(gpu_ws, cpu_ws, total_bytes, cudaMemcpyHostToDevice, stream));
-    cache = {image.width, image.height, net_w, net_h, gpu_ws};
-    yoloCheckKernel(warp_affine_bilinear_and_normalize_plane_kernel<<<grid, block, 0, stream>>>(
-        gpu_ws + kAffineHeaderBytes, image.width * 3, image.width, image.height, input_device,
-        net_w, net_h, reinterpret_cast<const float *>(gpu_ws + kAffineD2IOffset)));
+    dim3 grid((net_w + 31) / 32, (net_h + 31) / 32, static_cast<unsigned int>(chunk));
+    if (output_fp16) {
+      __half *dst = static_cast<__half *>(dst_tensor_gpu) + static_cast<size_t>(base) * per_img_elems;
+      yoloCheckKernel(warp_affine_batch_kernel<__half><<<grid, block, 0, stream>>>(
+          args, dst, net_w, net_h));
+    } else {
+      float *dst = static_cast<float *>(dst_tensor_gpu) + static_cast<size_t>(base) * per_img_elems;
+      yoloCheckKernel(warp_affine_batch_kernel<float><<<grid, block, 0, stream>>>(
+          args, dst, net_w, net_h));
+    }
   }
 }
 
 // ============================================================================
-// 3. Shared Task Base Class (I/O, Dynamic Batching, AABB Decode, CUDA Timing)
+// 3. Shared Task Base Class (FP16/FP32 I/O, Shared Preprocess, E2E CUDA Graph)
 // ============================================================================
+
+struct PostprocessStage {
+  virtual ~PostprocessStage() = default;
+  virtual void enqueue(cudaStream_t stream) const = 0;
+};
 
 class YoloTaskBase : public ITaskInfer {
  public:
+  static constexpr size_t kMaxE2EGraphs = 8;
+
+  struct E2EGraphKey {
+    int batch_size = 0;
+    bool shared_tensor = false;
+    bool extra_flag = false;
+    std::vector<int> src_dims;
+    std::vector<void *> ptrs;
+
+    bool operator==(const E2EGraphKey &o) const {
+      return batch_size == o.batch_size && shared_tensor == o.shared_tensor &&
+             extra_flag == o.extra_flag && src_dims == o.src_dims && ptrs == o.ptrs;
+    }
+  };
+
+  struct CachedE2EGraph {
+    E2EGraphKey key;
+    cudaGraphExec_t exec = nullptr;
+  };
+
   std::shared_ptr<trt::Infer> trt_;
   ModelConfig config_;
   DecodeMode mode_ = DecodeMode::V26;
@@ -604,17 +678,28 @@ class YoloTaskBase : public ITaskInfer {
   std::vector<int> output_binding_indices_;
   int network_input_width_ = 0;
   int network_input_height_ = 0;
+  bool input_is_fp16_ = false;
   bool isdynamic_model_ = false;
 
   std::vector<std::shared_ptr<trt::Memory<unsigned char>>> preprocess_buffers_;
   std::vector<CachedAffineSlot> affine_caches_;
-  trt::Memory<float> input_buffer_;
+  trt::Memory<uint8_t> input_buffer_;
   trt::Memory<float> output_boxarray_;
+
+  std::vector<CachedE2EGraph> e2e_graph_cache_;
+  int primed_e2e_batch_ = -1;
+  bool e2e_graph_unsupported_ = false;
+  cudaStream_t e2e_capture_stream_ = nullptr;
 
   cudaEvent_t ev_start_ = nullptr, ev_pre_ = nullptr, ev_infer_ = nullptr, ev_post_ = nullptr;
   InferTiming last_timing_;
 
   virtual ~YoloTaskBase() {
+    clear_e2e_graphs();
+    if (e2e_capture_stream_) {
+      cudaStreamDestroy(e2e_capture_stream_);
+      e2e_capture_stream_ = nullptr;
+    }
     if (ev_start_) cudaEventDestroy(ev_start_);
     if (ev_pre_) cudaEventDestroy(ev_pre_);
     if (ev_infer_) cudaEventDestroy(ev_infer_);
@@ -623,7 +708,11 @@ class YoloTaskBase : public ITaskInfer {
 
   virtual TaskType task_type() const override { return config_.task; }
   virtual InferTiming last_timing() const override { return last_timing_; }
+  virtual int input_width() const override { return network_input_width_; }
+  virtual int input_height() const override { return network_input_height_; }
+  virtual bool input_is_fp16() const override { return input_is_fp16_; }
   virtual bool cuda_graph_active() const override {
+    if (!e2e_graph_cache_.empty()) return true;
     return trt_ && trt_->cuda_graph_enabled() && trt_->cuda_graph_cache_size() > 0;
   }
 
@@ -636,6 +725,18 @@ class YoloTaskBase : public ITaskInfer {
   }
 
  protected:
+  void clear_e2e_graphs() {
+    for (size_t i = 0; i < e2e_graph_cache_.size(); ++i) {
+      if (e2e_graph_cache_[i].exec != nullptr) {
+        cudaGraphExecDestroy(e2e_graph_cache_[i].exec);
+      }
+    }
+    e2e_graph_cache_.clear();
+    primed_e2e_batch_ = -1;
+  }
+
+  size_t input_elem_bytes() const { return input_is_fp16_ ? sizeof(__half) : sizeof(float); }
+
   bool init_common(const ModelConfig &config, int expected_outputs) {
     config_ = config;
     mode_ = resolve_decode_mode(config.version, config.task);
@@ -646,7 +747,8 @@ class YoloTaskBase : public ITaskInfer {
 
     trt_ = trt::load(config.engine_file);
     if (trt_ == nullptr) return false;
-    trt_->set_cuda_graph(config.use_cuda_graph);
+    // Outer E2E CUDA Graph captures Pre + TRT + Post + D2H; fallback re-enables TRT-only graph.
+    trt_->set_cuda_graph(false);
     trt_->print();
 
     input_binding_index_ = -1;
@@ -672,6 +774,13 @@ class YoloTaskBase : public ITaskInfer {
       INFO("Unsupported input tensor shape: %s", trt::format_shape(input_dim).c_str());
       return false;
     }
+    trt::DType in_dt = trt_->dtype(input_binding_index_);
+    if (in_dt != trt::DType::FLOAT && in_dt != trt::DType::HALF) {
+      INFO("Unsupported input dtype (%d) for task %s; expected FP32 or FP16.",
+           static_cast<int>(in_dt), task_name(config.task));
+      return false;
+    }
+    input_is_fp16_ = (in_dt == trt::DType::HALF);
     network_input_height_ = input_dim[2];
     network_input_width_ = input_dim[3];
     isdynamic_model_ = trt_->has_dynamic_dim();
@@ -682,7 +791,8 @@ class YoloTaskBase : public ITaskInfer {
     int num_image = static_cast<int>(images.size());
     if (num_image == 0) return false;
     for (int i = 0; i < num_image; ++i) {
-      if ((images[i].bgrptr == nullptr && images[i].gpu_bgrptr == nullptr) ||
+      if ((images[i].bgrptr == nullptr && images[i].gpu_bgrptr == nullptr &&
+           images[i].gpu_tensor_ptr == nullptr) ||
           images[i].width <= 0 || images[i].height <= 0) {
         return false;
       }
@@ -701,8 +811,11 @@ class YoloTaskBase : public ITaskInfer {
       }
     }
 
-    size_t input_numel = static_cast<size_t>(network_input_width_) * network_input_height_ * 3;
-    input_buffer_.gpu(static_cast<size_t>(infer_batch_size) * input_numel);
+    const size_t per_img_bytes =
+        static_cast<size_t>(network_input_width_) * network_input_height_ * 3 * input_elem_bytes();
+    if (!is_shared_tensor_batch(images)) {
+      input_buffer_.gpu(static_cast<size_t>(infer_batch_size) * per_img_bytes);
+    }
     while (static_cast<int>(preprocess_buffers_.size()) < infer_batch_size) {
       preprocess_buffers_.push_back(std::make_shared<trt::Memory<unsigned char>>());
       affine_caches_.push_back(CachedAffineSlot{});
@@ -710,38 +823,237 @@ class YoloTaskBase : public ITaskInfer {
     return true;
   }
 
-  bool run_preprocess_and_infer(const std::vector<Image> &images,
-                                const std::vector<void *> &bindings,
-                                std::vector<AffineMatrix> &affines, cudaStream_t stream) {
-    yoloCheckRuntime(cudaEventRecord(ev_start_, stream));
-    affines.resize(images.size());
-    for (size_t i = 0; i < images.size(); ++i) {
-      preprocess_single_image(static_cast<int>(i), images[i], input_buffer_.gpu(),
-                              network_input_width_, network_input_height_, preprocess_buffers_[i],
-                              affine_caches_[i], affines[i], stream);
+  bool is_shared_tensor_batch(const std::vector<Image> &images) const {
+    if (images.empty() || images[0].gpu_tensor_ptr == nullptr) return false;
+    const size_t per_img_bytes =
+        static_cast<size_t>(network_input_width_) * network_input_height_ * 3 * input_elem_bytes();
+    const uint8_t *base = static_cast<const uint8_t *>(images[0].gpu_tensor_ptr);
+    for (size_t i = 1; i < images.size(); ++i) {
+      if (images[i].gpu_tensor_ptr != base + i * per_img_bytes) return false;
     }
-    yoloCheckRuntime(cudaEventRecord(ev_pre_, stream));
-    if (!trt_->forward(bindings, stream)) {
-      INFO("%s: TensorRT forward failed.", task_name(config_.task));
-      return false;
-    }
-    yoloCheckRuntime(cudaEventRecord(ev_infer_, stream));
     return true;
   }
 
+  // Ensures affine headers (and optional host BGR8 inputs) are staged on GPU before graph launch.
+  void prepare_inputs_and_affines(const std::vector<Image> &images, std::vector<void *> &bindings,
+                                  std::vector<AffineMatrix> &affines,
+                                  std::vector<const uint8_t *> &src_gpu_ptrs,
+                                  bool &use_shared_tensor, cudaStream_t stream) {
+    const size_t n = images.size();
+    use_shared_tensor = is_shared_tensor_batch(images);
+    affines.resize(n);
+    src_gpu_ptrs.assign(n, nullptr);
+
+    for (size_t i = 0; i < n; ++i) {
+      affines[i].compute(images[i].width, images[i].height, network_input_width_,
+                         network_input_height_);
+      auto &cache = affine_caches_[i];
+      if (!use_shared_tensor && images[i].gpu_bgrptr == nullptr) {
+        const size_t size_image = static_cast<size_t>(images[i].width) * images[i].height * 3;
+        const size_t total_bytes = kAffineHeaderBytes + size_image;
+        uint8_t *gpu_ws = preprocess_buffers_[i]->gpu(total_bytes);
+        uint8_t *cpu_ws = preprocess_buffers_[i]->cpu(total_bytes);
+        std::memcpy(cpu_ws + kAffineD2IOffset, affines[i].d2i, sizeof(affines[i].d2i));
+        std::memcpy(cpu_ws + kAffineI2DOffset, affines[i].i2d, sizeof(affines[i].i2d));
+        std::memcpy(cpu_ws + kAffineHeaderBytes, images[i].bgrptr, size_image);
+        yoloCheckRuntime(cudaMemcpyAsync(gpu_ws, cpu_ws, total_bytes, cudaMemcpyHostToDevice, stream));
+        cache = {images[i].width, images[i].height, network_input_width_, network_input_height_,
+                 gpu_ws};
+        src_gpu_ptrs[i] = gpu_ws + kAffineHeaderBytes;
+      } else {
+        uint8_t *gpu_ws = preprocess_buffers_[i]->gpu(kAffineHeaderBytes);
+        if (cache.gpu_ptr != gpu_ws || cache.src_w != images[i].width ||
+            cache.src_h != images[i].height || cache.net_w != network_input_width_ ||
+            cache.net_h != network_input_height_) {
+          uint8_t *cpu_ws = preprocess_buffers_[i]->cpu(kAffineHeaderBytes);
+          std::memcpy(cpu_ws + kAffineD2IOffset, affines[i].d2i, sizeof(affines[i].d2i));
+          std::memcpy(cpu_ws + kAffineI2DOffset, affines[i].i2d, sizeof(affines[i].i2d));
+          yoloCheckRuntime(
+              cudaMemcpyAsync(gpu_ws, cpu_ws, kAffineHeaderBytes, cudaMemcpyHostToDevice, stream));
+          cache = {images[i].width, images[i].height, network_input_width_, network_input_height_,
+                   gpu_ws};
+        }
+        src_gpu_ptrs[i] = static_cast<const uint8_t *>(images[i].gpu_bgrptr);
+      }
+    }
+
+    bindings[input_binding_index_] = use_shared_tensor
+                                         ? const_cast<void *>(images[0].gpu_tensor_ptr)
+                                         : static_cast<void *>(input_buffer_.gpu());
+  }
+
+  // Executes [Optional Preprocess] + TRT + Postprocess + D2H, capturing all of it into one
+  // whole-pipeline CUDA Graph when use_cuda_graph is enabled (with transparent fallback).
+  bool run_e2e_gpu_stage(const std::vector<Image> &images, std::vector<void *> &bindings,
+                         std::vector<AffineMatrix> &affines, const PostprocessStage &post_stage,
+                         const std::vector<void *> &extra_ptrs, bool extra_flag,
+                         cudaStream_t stream) {
+    std::vector<const uint8_t *> src_gpu_ptrs;
+    bool use_shared_tensor = false;
+    prepare_inputs_and_affines(images, bindings, affines, src_gpu_ptrs, use_shared_tensor, stream);
+
+    auto run_direct = [&](cudaStream_t s, bool record_events) -> bool {
+      if (record_events) yoloCheckRuntime(cudaEventRecord(ev_start_, s));
+      if (!use_shared_tensor) {
+        launch_warp_affine_batch(src_gpu_ptrs, images, affines, input_buffer_.gpu(),
+                                 network_input_width_, network_input_height_, input_is_fp16_, s);
+      }
+      if (record_events) yoloCheckRuntime(cudaEventRecord(ev_pre_, s));
+      bool ok = record_events ? trt_->forward(bindings, s) : trt_->forward_direct(bindings, s);
+      if (!ok) {
+        INFO("%s: TensorRT forward failed.", task_name(config_.task));
+        return false;
+      }
+      if (record_events) yoloCheckRuntime(cudaEventRecord(ev_infer_, s));
+      post_stage.enqueue(s);
+      if (record_events) yoloCheckRuntime(cudaEventRecord(ev_post_, s));
+      return true;
+    };
+
+    if (!config_.use_cuda_graph || e2e_graph_unsupported_) {
+      return run_direct(stream, true);
+    }
+
+    E2EGraphKey key;
+    key.batch_size = static_cast<int>(images.size());
+    key.shared_tensor = use_shared_tensor;
+    key.extra_flag = extra_flag;
+    key.src_dims.reserve(images.size() * 2);
+    for (size_t i = 0; i < images.size(); ++i) {
+      key.src_dims.push_back(images[i].width);
+      key.src_dims.push_back(images[i].height);
+    }
+    key.ptrs.reserve(bindings.size() + images.size() * 2 + extra_ptrs.size());
+    for (size_t i = 0; i < bindings.size(); ++i) key.ptrs.push_back(bindings[i]);
+    if (!use_shared_tensor) {
+      for (size_t i = 0; i < src_gpu_ptrs.size(); ++i) {
+        key.ptrs.push_back(const_cast<uint8_t *>(src_gpu_ptrs[i]));
+      }
+    }
+    for (size_t i = 0; i < images.size(); ++i) {
+      key.ptrs.push_back(preprocess_buffers_[i]->gpu());
+    }
+    for (size_t i = 0; i < extra_ptrs.size(); ++i) key.ptrs.push_back(extra_ptrs[i]);
+
+    // 1. Fast path: replay cached End-to-End CUDA Graph (Pre + TRT + Post + D2H in 1 launch!)
+    for (size_t i = 0; i < e2e_graph_cache_.size(); ++i) {
+      if (e2e_graph_cache_[i].key == key) {
+        yoloCheckRuntime(cudaEventRecord(ev_start_, stream));
+        yoloCheckRuntime(cudaEventRecord(ev_pre_, stream));
+        cudaError_t launch_err = cudaGraphLaunch(e2e_graph_cache_[i].exec, stream);
+        if (launch_err == cudaSuccess) {
+          yoloCheckRuntime(cudaEventRecord(ev_infer_, stream));
+          yoloCheckRuntime(cudaEventRecord(ev_post_, stream));
+          return true;
+        }
+        INFO("%s: E2E CUDA Graph launch failed (%s); falling back.", task_name(config_.task),
+             cudaGetErrorString(launch_err));
+        clear_e2e_graphs();
+        e2e_graph_unsupported_ = true;
+        trt_->set_cuda_graph(config_.use_cuda_graph);
+        return run_direct(stream, true);
+      }
+    }
+
+    // 2. First invocation for this batch_size: prime TRT context & dynamic shapes once
+    //    (keying prime by batch_size ensures rotating triple-buffer pointers capture cleanly!)
+    if (primed_e2e_batch_ != key.batch_size) {
+      primed_e2e_batch_ = key.batch_size;
+      return run_direct(stream, true);
+    }
+
+    // 3. Second invocation: sync caller stream, capture full Pre + TRT + Post + D2H on private stream
+    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+      e2e_graph_unsupported_ = true;
+      cudaGetLastError();
+      trt_->set_cuda_graph(config_.use_cuda_graph);
+      return run_direct(stream, true);
+    }
+    if (e2e_capture_stream_ == nullptr) {
+      if (cudaStreamCreateWithFlags(&e2e_capture_stream_, cudaStreamNonBlocking) != cudaSuccess) {
+        e2e_graph_unsupported_ = true;
+        cudaGetLastError();
+        trt_->set_cuda_graph(config_.use_cuda_graph);
+        return run_direct(stream, true);
+      }
+    }
+
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    cudaError_t cap_err =
+        cudaStreamBeginCapture(e2e_capture_stream_, cudaStreamCaptureModeThreadLocal);
+    if (cap_err == cudaSuccess) {
+      bool ok = run_direct(e2e_capture_stream_, false);
+      cudaError_t end_err = cudaStreamEndCapture(e2e_capture_stream_, &graph);
+      if (ok && end_err == cudaSuccess && graph != nullptr) {
+#if CUDART_VERSION >= 12000
+        cudaError_t inst_err = cudaGraphInstantiate(&exec, graph, 0);
+#else
+        cudaError_t inst_err = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+#endif
+        cudaGraphDestroy(graph);
+        graph = nullptr;
+        if (inst_err != cudaSuccess) {
+          exec = nullptr;
+          cudaGetLastError();
+        }
+      } else {
+        if (graph != nullptr) cudaGraphDestroy(graph);
+        cudaGetLastError();
+      }
+    } else {
+      cudaGetLastError();
+    }
+
+    if (exec == nullptr) {
+      INFO("%s: E2E CUDA Graph capture unsupported; falling back to TRT CUDA Graph.",
+           task_name(config_.task));
+      e2e_graph_unsupported_ = true;
+      trt_->set_cuda_graph(config_.use_cuda_graph);
+      return run_direct(stream, true);
+    }
+
+    if (e2e_graph_cache_.size() >= kMaxE2EGraphs) {
+      cudaGraphExecDestroy(e2e_graph_cache_[0].exec);
+      e2e_graph_cache_.erase(e2e_graph_cache_.begin());
+    }
+    e2e_graph_cache_.push_back({key, exec});
+    INFO("%s: Captured E2E CUDA Graph #%zu (batch=%d, shared_preproc=%d, fp16_in=%d).",
+         task_name(config_.task), e2e_graph_cache_.size(), key.batch_size,
+         key.shared_tensor ? 1 : 0, input_is_fp16_ ? 1 : 0);
+
+    yoloCheckRuntime(cudaEventRecord(ev_start_, stream));
+    yoloCheckRuntime(cudaEventRecord(ev_pre_, stream));
+    cudaError_t launch_err = cudaGraphLaunch(exec, stream);
+    if (launch_err == cudaSuccess) {
+      yoloCheckRuntime(cudaEventRecord(ev_infer_, stream));
+      yoloCheckRuntime(cudaEventRecord(ev_post_, stream));
+      return true;
+    }
+
+    INFO("%s: E2E CUDA Graph launch failed after capture (%s); falling back.",
+         task_name(config_.task), cudaGetErrorString(launch_err));
+    clear_e2e_graphs();
+    e2e_graph_unsupported_ = true;
+    trt_->set_cuda_graph(config_.use_cuda_graph);
+    return run_direct(stream, true);
+  }
+
   void decode_aabb_batch(const float *predict_gpu, size_t per_img, int num_image,
-                         const TensorLayoutInfo &layout, int num_classes, cudaStream_t stream) {
+                         const TensorLayoutInfo &layout, int num_classes, cudaStream_t stream) const {
     auto grid = make_grid_dims(layout.num_anchors);
     auto block = make_block_dims(layout.num_anchors);
     auto nms_grid = make_grid_dims(kMaxImageBoxes);
     auto nms_block = make_block_dims(kMaxImageBoxes);
+
+    yoloCheckKernel(reset_boxarray_counts_kernel<<<(num_image + 31) / 32, 32, 0, stream>>>(
+        output_boxarray_.gpu(), kBoxArrayStride, num_image));
 
     for (int ib = 0; ib < num_image; ++ib) {
       float *boxarray_dev = output_boxarray_.gpu() + ib * kBoxArrayStride;
       const float *d2i_dev =
           reinterpret_cast<const float *>(preprocess_buffers_[ib]->gpu() + kAffineD2IOffset);
       const float *img_pred = predict_gpu + ib * per_img;
-      yoloCheckRuntime(cudaMemsetAsync(boxarray_dev, 0, sizeof(float), stream));
 
       if (layout.num_anchors <= 0) continue;
       if (mode_ == DecodeMode::V26) {
@@ -818,18 +1130,29 @@ class DetectTask : public YoloTaskBase {
     output_boxarray_.cpu(static_cast<size_t>(infer_batch_size) * kBoxArrayStride);
 
     std::vector<void *> bindings(trt_->num_bindings(), nullptr);
-    bindings[input_binding_index_] = input_buffer_.gpu();
     bindings[output_binding_index_] = predict_.gpu();
+
+    struct DetectPost : PostprocessStage {
+      const DetectTask *self;
+      size_t per_img;
+      int num_image;
+      void enqueue(cudaStream_t s) const override {
+        self->decode_aabb_batch(self->predict_.gpu(), per_img, num_image, self->layout_,
+                                self->num_classes_, s);
+        yoloCheckRuntime(cudaMemcpyAsync(self->output_boxarray_.cpu(), self->output_boxarray_.gpu(),
+                                         num_image * kBoxArrayStride * sizeof(float),
+                                         cudaMemcpyDeviceToHost, s));
+      }
+    };
+    DetectPost post;
+    post.self = this;
+    post.per_img = per_img;
+    post.num_image = num_image;
 
     cudaStream_t stream_ = static_cast<cudaStream_t>(stream);
     std::vector<AffineMatrix> affines;
-    if (!run_preprocess_and_infer(images, bindings, affines, stream_)) return {};
-
-    decode_aabb_batch(predict_.gpu(), per_img, num_image, layout_, num_classes_, stream_);
-    yoloCheckRuntime(cudaMemcpyAsync(output_boxarray_.cpu(), output_boxarray_.gpu(),
-                                     num_image * kBoxArrayStride * sizeof(float),
-                                     cudaMemcpyDeviceToHost, stream_));
-    yoloCheckRuntime(cudaEventRecord(ev_post_, stream_));
+    std::vector<void *> extra_ptrs = {output_boxarray_.gpu(), output_boxarray_.cpu()};
+    if (!run_e2e_gpu_stage(images, bindings, affines, post, extra_ptrs, false, stream_)) return {};
     yoloCheckRuntime(cudaStreamSynchronize(stream_));
 
     auto cpu_start = std::chrono::steady_clock::now();
@@ -920,18 +1243,32 @@ class SegmentTask : public YoloTaskBase {
     output_boxarray_.cpu(static_cast<size_t>(infer_batch_size) * kBoxArrayStride);
 
     std::vector<void *> bindings(trt_->num_bindings(), nullptr);
-    bindings[input_binding_index_] = input_buffer_.gpu();
     bindings[det_binding_index_] = det_predict_.gpu();
     bindings[proto_binding_index_] = proto_predict_.gpu();
 
+    struct SegmentStageAPost : PostprocessStage {
+      const SegmentTask *self;
+      size_t per_det;
+      int num_image;
+      void enqueue(cudaStream_t s) const override {
+        self->decode_aabb_batch(self->det_predict_.gpu(), per_det, num_image, self->det_layout_,
+                                self->num_classes_, s);
+        yoloCheckRuntime(cudaMemcpyAsync(self->output_boxarray_.cpu(), self->output_boxarray_.gpu(),
+                                         num_image * kBoxArrayStride * sizeof(float),
+                                         cudaMemcpyDeviceToHost, s));
+      }
+    };
+    SegmentStageAPost stage_a;
+    stage_a.self = this;
+    stage_a.per_det = per_det;
+    stage_a.num_image = num_image;
+
     cudaStream_t stream_ = static_cast<cudaStream_t>(stream);
     std::vector<AffineMatrix> affines;
-    if (!run_preprocess_and_infer(images, bindings, affines, stream_)) return {};
-
-    decode_aabb_batch(det_predict_.gpu(), per_det, num_image, det_layout_, num_classes_, stream_);
-    yoloCheckRuntime(cudaMemcpyAsync(output_boxarray_.cpu(), output_boxarray_.gpu(),
-                                     num_image * kBoxArrayStride * sizeof(float),
-                                     cudaMemcpyDeviceToHost, stream_));
+    std::vector<void *> extra_ptrs = {output_boxarray_.gpu(), output_boxarray_.cpu()};
+    if (!run_e2e_gpu_stage(images, bindings, affines, stage_a, extra_ptrs, false, stream_)) {
+      return {};
+    }
     yoloCheckRuntime(cudaStreamSynchronize(stream_));
 
     struct MaskJob {
@@ -1080,34 +1417,45 @@ class PoseTask : public YoloTaskBase {
     output_keypoints_.cpu(static_cast<size_t>(infer_batch_size) * per_kpt);
 
     std::vector<void *> bindings(trt_->num_bindings(), nullptr);
-    bindings[input_binding_index_] = input_buffer_.gpu();
     bindings[output_binding_index_] = predict_.gpu();
+
+    struct PosePost : PostprocessStage {
+      const PoseTask *self;
+      size_t per_img, per_kpt;
+      int num_image;
+      void enqueue(cudaStream_t s) const override {
+        self->decode_aabb_batch(self->predict_.gpu(), per_img, num_image, self->layout_, 1, s);
+        auto kpt_grid = make_grid_dims(kMaxImageBoxes);
+        auto kpt_block = make_block_dims(kMaxImageBoxes);
+        for (int ib = 0; ib < num_image; ++ib) {
+          if (self->layout_.num_anchors <= 0) continue;
+          const float *d2i_dev = reinterpret_cast<const float *>(
+              self->preprocess_buffers_[ib]->gpu() + kAffineD2IOffset);
+          yoloCheckKernel(decode_pose_keypoints_kernel<<<kpt_grid, kpt_block, 0, s>>>(
+              self->predict_.gpu() + ib * per_img, self->layout_.num_anchors,
+              self->layout_.channel_dim, self->layout_.channel_first, self->kpt_offset_,
+              self->num_keypoints_, d2i_dev, self->output_boxarray_.gpu() + ib * kBoxArrayStride,
+              kMaxImageBoxes, self->output_keypoints_.gpu() + ib * per_kpt));
+        }
+        yoloCheckRuntime(cudaMemcpyAsync(self->output_boxarray_.cpu(), self->output_boxarray_.gpu(),
+                                         num_image * kBoxArrayStride * sizeof(float),
+                                         cudaMemcpyDeviceToHost, s));
+        yoloCheckRuntime(cudaMemcpyAsync(self->output_keypoints_.cpu(), self->output_keypoints_.gpu(),
+                                         num_image * per_kpt * sizeof(float),
+                                         cudaMemcpyDeviceToHost, s));
+      }
+    };
+    PosePost post;
+    post.self = this;
+    post.per_img = per_img;
+    post.per_kpt = per_kpt;
+    post.num_image = num_image;
 
     cudaStream_t stream_ = static_cast<cudaStream_t>(stream);
     std::vector<AffineMatrix> affines;
-    if (!run_preprocess_and_infer(images, bindings, affines, stream_)) return {};
-
-    decode_aabb_batch(predict_.gpu(), per_img, num_image, layout_, 1, stream_);
-    auto kpt_grid = make_grid_dims(kMaxImageBoxes);
-    auto kpt_block = make_block_dims(kMaxImageBoxes);
-    for (int ib = 0; ib < num_image; ++ib) {
-      if (layout_.num_anchors <= 0) continue;
-      const float *d2i_dev =
-          reinterpret_cast<const float *>(preprocess_buffers_[ib]->gpu() + kAffineD2IOffset);
-      yoloCheckKernel(decode_pose_keypoints_kernel<<<kpt_grid, kpt_block, 0, stream_>>>(
-          predict_.gpu() + ib * per_img, layout_.num_anchors, layout_.channel_dim,
-          layout_.channel_first, kpt_offset_, num_keypoints_, d2i_dev,
-          output_boxarray_.gpu() + ib * kBoxArrayStride, kMaxImageBoxes,
-          output_keypoints_.gpu() + ib * per_kpt));
-    }
-
-    yoloCheckRuntime(cudaMemcpyAsync(output_boxarray_.cpu(), output_boxarray_.gpu(),
-                                     num_image * kBoxArrayStride * sizeof(float),
-                                     cudaMemcpyDeviceToHost, stream_));
-    yoloCheckRuntime(cudaMemcpyAsync(output_keypoints_.cpu(), output_keypoints_.gpu(),
-                                     num_image * per_kpt * sizeof(float), cudaMemcpyDeviceToHost,
-                                     stream_));
-    yoloCheckRuntime(cudaEventRecord(ev_post_, stream_));
+    std::vector<void *> extra_ptrs = {output_boxarray_.gpu(), output_boxarray_.cpu(),
+                                      output_keypoints_.gpu(), output_keypoints_.cpu()};
+    if (!run_e2e_gpu_stage(images, bindings, affines, post, extra_ptrs, false, stream_)) return {};
     yoloCheckRuntime(cudaStreamSynchronize(stream_));
 
     auto cpu_start = std::chrono::steady_clock::now();
@@ -1180,42 +1528,52 @@ class ObbTask : public YoloTaskBase {
     output_boxarray_.cpu(static_cast<size_t>(infer_batch_size) * kBoxArrayStride);
 
     std::vector<void *> bindings(trt_->num_bindings(), nullptr);
-    bindings[input_binding_index_] = input_buffer_.gpu();
     bindings[output_binding_index_] = predict_.gpu();
+
+    struct ObbPost : PostprocessStage {
+      const ObbTask *self;
+      size_t per_img;
+      int num_image;
+      void enqueue(cudaStream_t s) const override {
+        auto grid = make_grid_dims(self->layout_.num_anchors);
+        auto block = make_block_dims(self->layout_.num_anchors);
+        auto nms_grid = make_grid_dims(kMaxImageBoxes);
+        auto nms_block = make_block_dims(kMaxImageBoxes);
+        yoloCheckKernel(reset_boxarray_counts_kernel<<<(num_image + 31) / 32, 32, 0, s>>>(
+            self->output_boxarray_.gpu(), kBoxArrayStride, num_image));
+        for (int ib = 0; ib < num_image; ++ib) {
+          float *boxarray_dev = self->output_boxarray_.gpu() + ib * kBoxArrayStride;
+          const float *d2i_dev = reinterpret_cast<const float *>(
+              self->preprocess_buffers_[ib]->gpu() + kAffineD2IOffset);
+          const float *img_pred = self->predict_.gpu() + ib * per_img;
+          if (self->layout_.num_anchors <= 0) continue;
+          if (self->mode_ == DecodeMode::V26) {
+            yoloCheckKernel(decode_obb_e2e_kernel<<<grid, block, 0, s>>>(
+                img_pred, self->layout_.num_anchors, self->layout_.channel_dim,
+                self->config_.confidence_threshold, d2i_dev, boxarray_dev, kMaxImageBoxes));
+          } else {
+            yoloCheckKernel(decode_obb_v8_kernel<<<grid, block, 0, s>>>(
+                img_pred, self->layout_.num_anchors, self->num_classes_, self->layout_.channel_dim,
+                self->layout_.channel_first, self->config_.confidence_threshold, d2i_dev,
+                boxarray_dev, kMaxImageBoxes));
+            yoloCheckKernel(fast_nms_obb_kernel<<<nms_grid, nms_block, 0, s>>>(
+                boxarray_dev, kMaxImageBoxes, self->config_.nms_threshold));
+          }
+        }
+        yoloCheckRuntime(cudaMemcpyAsync(self->output_boxarray_.cpu(), self->output_boxarray_.gpu(),
+                                         num_image * kBoxArrayStride * sizeof(float),
+                                         cudaMemcpyDeviceToHost, s));
+      }
+    };
+    ObbPost post;
+    post.self = this;
+    post.per_img = per_img;
+    post.num_image = num_image;
 
     cudaStream_t stream_ = static_cast<cudaStream_t>(stream);
     std::vector<AffineMatrix> affines;
-    if (!run_preprocess_and_infer(images, bindings, affines, stream_)) return {};
-
-    auto grid = make_grid_dims(layout_.num_anchors);
-    auto block = make_block_dims(layout_.num_anchors);
-    auto nms_grid = make_grid_dims(kMaxImageBoxes);
-    auto nms_block = make_block_dims(kMaxImageBoxes);
-    for (int ib = 0; ib < num_image; ++ib) {
-      float *boxarray_dev = output_boxarray_.gpu() + ib * kBoxArrayStride;
-      const float *d2i_dev =
-          reinterpret_cast<const float *>(preprocess_buffers_[ib]->gpu() + kAffineD2IOffset);
-      const float *img_pred = predict_.gpu() + ib * per_img;
-      yoloCheckRuntime(cudaMemsetAsync(boxarray_dev, 0, sizeof(float), stream_));
-
-      if (layout_.num_anchors <= 0) continue;
-      if (mode_ == DecodeMode::V26) {
-        yoloCheckKernel(decode_obb_e2e_kernel<<<grid, block, 0, stream_>>>(
-            img_pred, layout_.num_anchors, layout_.channel_dim, config_.confidence_threshold,
-            d2i_dev, boxarray_dev, kMaxImageBoxes));
-      } else {
-        yoloCheckKernel(decode_obb_v8_kernel<<<grid, block, 0, stream_>>>(
-            img_pred, layout_.num_anchors, num_classes_, layout_.channel_dim, layout_.channel_first,
-            config_.confidence_threshold, d2i_dev, boxarray_dev, kMaxImageBoxes));
-        yoloCheckKernel(fast_nms_obb_kernel<<<nms_grid, nms_block, 0, stream_>>>(
-            boxarray_dev, kMaxImageBoxes, config_.nms_threshold));
-      }
-    }
-
-    yoloCheckRuntime(cudaMemcpyAsync(output_boxarray_.cpu(), output_boxarray_.gpu(),
-                                     num_image * kBoxArrayStride * sizeof(float),
-                                     cudaMemcpyDeviceToHost, stream_));
-    yoloCheckRuntime(cudaEventRecord(ev_post_, stream_));
+    std::vector<void *> extra_ptrs = {output_boxarray_.gpu(), output_boxarray_.cpu()};
+    if (!run_e2e_gpu_stage(images, bindings, affines, post, extra_ptrs, false, stream_)) return {};
     yoloCheckRuntime(cudaStreamSynchronize(stream_));
 
     auto cpu_start = std::chrono::steady_clock::now();
@@ -1297,29 +1655,62 @@ class DepthTask : public YoloTaskBase {
     }
 
     std::vector<void *> bindings(trt_->num_bindings(), nullptr);
-    bindings[input_binding_index_] = input_buffer_.gpu();
     bindings[output_binding_index_] = depth_predict_.gpu();
+
+    struct DepthPost : PostprocessStage {
+      const DepthTask *self;
+      const std::vector<Image> *images;
+      const std::vector<AffineMatrix> *affines;
+      const std::vector<size_t> *out_offsets;
+      size_t per_pred, total_floats;
+      int num_image;
+      void enqueue(cudaStream_t s) const override {
+        dim3 block(32, 32);
+        for (int base = 0; base < num_image; base += kMaxGraphBatch) {
+          int chunk = host_min(kMaxGraphBatch, num_image - base);
+          BatchDepthArgs args{};
+          args.count = chunk;
+          int max_w = 1, max_h = 1;
+          for (int i = 0; i < chunk; ++i) {
+            int ib = base + i;
+            args.src_w[i] = (*images)[ib].width;
+            args.src_h[i] = (*images)[ib].height;
+            args.out_offsets[i] = (*out_offsets)[ib];
+            std::memcpy(args.i2d[i], (*affines)[ib].i2d, sizeof(args.i2d[i]));
+            if (args.src_w[i] > max_w) max_w = args.src_w[i];
+            if (args.src_h[i] > max_h) max_h = args.src_h[i];
+          }
+          dim3 grid((max_w + 31) / 32, (max_h + 31) / 32, static_cast<unsigned int>(chunk));
+          yoloCheckKernel(unletterbox_depth_batch_kernel<<<grid, block, 0, s>>>(
+              self->depth_predict_.gpu() + static_cast<size_t>(base) * per_pred, per_pred,
+              self->depth_w_, self->depth_h_, self->network_input_width_,
+              self->network_input_height_, args, self->output_depth_.gpu()));
+        }
+        if (self->config_.depth_host_copy) {
+          yoloCheckRuntime(cudaMemcpyAsync(self->output_depth_.cpu(), self->output_depth_.gpu(),
+                                           total_floats * sizeof(float), cudaMemcpyDeviceToHost,
+                                           s));
+        }
+      }
+    };
 
     cudaStream_t stream_ = static_cast<cudaStream_t>(stream);
     std::vector<AffineMatrix> affines;
-    if (!run_preprocess_and_infer(images, bindings, affines, stream_)) return {};
+    DepthPost post;
+    post.self = this;
+    post.images = &images;
+    post.affines = &affines;
+    post.out_offsets = &out_offsets;
+    post.per_pred = per_pred;
+    post.total_floats = total_floats;
+    post.num_image = num_image;
 
-    for (int ib = 0; ib < num_image; ++ib) {
-      const float *i2d_dev =
-          reinterpret_cast<const float *>(preprocess_buffers_[ib]->gpu() + kAffineI2DOffset);
-      dim3 grid((images[ib].width + 31) / 32, (images[ib].height + 31) / 32), block(32, 32);
-      yoloCheckKernel(unletterbox_depth_kernel<<<grid, block, 0, stream_>>>(
-          depth_predict_.gpu() + ib * per_pred, depth_w_, depth_h_, network_input_width_,
-          network_input_height_, i2d_dev, output_depth_.gpu() + out_offsets[ib], images[ib].width,
-          images[ib].height));
+    std::vector<void *> extra_ptrs = {output_depth_.gpu()};
+    if (config_.depth_host_copy) extra_ptrs.push_back(output_depth_.cpu());
+    if (!run_e2e_gpu_stage(images, bindings, affines, post, extra_ptrs, config_.depth_host_copy,
+                           stream_)) {
+      return {};
     }
-
-    if (config_.depth_host_copy) {
-      yoloCheckRuntime(cudaMemcpyAsync(output_depth_.cpu(), output_depth_.gpu(),
-                                       total_floats * sizeof(float), cudaMemcpyDeviceToHost,
-                                       stream_));
-    }
-    yoloCheckRuntime(cudaEventRecord(ev_post_, stream_));
     yoloCheckRuntime(cudaStreamSynchronize(stream_));
 
     auto cpu_start = std::chrono::steady_clock::now();
@@ -1349,6 +1740,23 @@ class DepthTask : public YoloTaskBase {
 // ============================================================================
 // 5. Matrix Validator, Factory & Parsers
 // ============================================================================
+
+bool preprocess_batch_gpu(const std::vector<Image> &images, int net_w, int net_h,
+                          bool output_fp16, void *out_gpu_tensor, void *stream) {
+  if (images.empty() || net_w <= 0 || net_h <= 0 || out_gpu_tensor == nullptr) return false;
+  std::vector<const uint8_t *> src_gpu_ptrs(images.size(), nullptr);
+  std::vector<AffineMatrix> affines(images.size());
+  for (size_t i = 0; i < images.size(); ++i) {
+    if (images[i].gpu_bgrptr == nullptr || images[i].width <= 0 || images[i].height <= 0) {
+      return false;
+    }
+    src_gpu_ptrs[i] = static_cast<const uint8_t *>(images[i].gpu_bgrptr);
+    affines[i].compute(images[i].width, images[i].height, net_w, net_h);
+  }
+  launch_warp_affine_batch(src_gpu_ptrs, images, affines, out_gpu_tensor, net_w, net_h,
+                           output_fp16, static_cast<cudaStream_t>(stream));
+  return true;
+}
 
 bool is_model_task_supported(ModelVersion version, TaskType task) {
   switch (task) {
