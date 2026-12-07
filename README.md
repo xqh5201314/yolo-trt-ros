@@ -106,11 +106,12 @@ bool cg_active = infer->cuda_graph_active();         // 确认 CUDA Graph 已捕
 - **订阅话题**（`ApproximateTime` 6 路同步压缩图像 `sensor_msgs/CompressedImage`）：
   - `front_120/src_rgb/compressed`、`left_front/src_rgb/compressed`、`left_rear/src_rgb/compressed`
   - `rear/src_rgb/compressed`、`right_front/src_rgb/compressed`、`right_rear/src_rgb/compressed`
-- **发布话题**：
-  - `<output_topic_prefix>_{1..6}`（`sensor_msgs/Image`，`bgr8` 可视化图）
+- **发布话题（严格按需订阅渲染 `getNumSubscribers() > 0`，无人订阅的话题零渲染开销）**：
+  - `<output_topic_prefix>_{1..6}`（`sensor_msgs/Image`，`bgr8` 单任务可视化图）
   - `<depth_raw_topic_prefix>_{1..6}`（`sensor_msgs/Image`，`32FC1` 原始米制深度图）
   - `combined_result_{1..6}`（`sensor_msgs/Image`，`bgr8`，默认 `combine_overlay: true` 统一叠加 1~4 个非深度任务；单非深度任务时零拷贝复用原图消息）
-- **配置模式**：统一通过 YAML `models:` 列表配置 **1 个或多个** 并发模型（支持每模型独立配置 `use_cuda_graph`、`confidence_threshold`、`nms_threshold` 等）；可视化类别名与骨架通过 ROS 参数（`coco_labels` / `dota_labels` / `coco_skeleton` 或每模型 `labels` / `skeleton`）配置，源码中零硬编码标签表与本机路径。
+  - `combined_grid` / `depth_grid`（`sensor_msgs/Image`，`bgr8`，`960×810` 6 路 3×2 拼接总览图，左侧叠加 4 任务、右侧 Turbo 伪彩深度，适配 RViz 左右分屏实时监控）
+- **配置模式**：统一通过 YAML `models:` 列表配置 **1 个或多个** 并发模型（支持每模型独立配置 `use_cuda_graph`、`confidence_threshold`、`nms_threshold` 等）；内置 `[6-Cam Perf]` 分阶段耗时统计（解码 / 上传 / 推理 / 渲染发布 / 实时 FPS）；可视化类别名与骨架通过 ROS 参数（`coco_labels` / `dota_labels` / `coco_skeleton` 或每模型 `labels` / `skeleton`）配置，源码中零硬编码标签表与本机路径。
 
 ---
 

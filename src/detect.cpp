@@ -120,14 +120,19 @@ void draw_detect_or_seg_or_pose(cv::Mat &image, const yolo::FrameResult &result,
         cv::resize(raw_mask, resized_mask, cv::Size(roi_w, roi_h), 0, 0, cv::INTER_LINEAR);
 
         cv::Mat roi = image(cv::Rect(x1, y1, roi_w, roi_h));
+        const int a256 = static_cast<int>(alpha * 256.0f + 0.5f);
+        const int ia256 = 256 - a256;
+        const int b_term = static_cast<int>(b) * a256;
+        const int g_term = static_cast<int>(g) * a256;
+        const int r_term = static_cast<int>(r) * a256;
         for (int row = 0; row < roi_h; ++row) {
           const uint8_t *mptr = resized_mask.ptr<uint8_t>(row);
           cv::Vec3b *iptr = roi.ptr<cv::Vec3b>(row);
           for (int col = 0; col < roi_w; ++col) {
             if (mptr[col] >= mask_thresh_u8) {
-              iptr[col][0] = static_cast<uint8_t>(iptr[col][0] * (1.0f - alpha) + b * alpha);
-              iptr[col][1] = static_cast<uint8_t>(iptr[col][1] * (1.0f - alpha) + g * alpha);
-              iptr[col][2] = static_cast<uint8_t>(iptr[col][2] * (1.0f - alpha) + r * alpha);
+              iptr[col][0] = static_cast<uint8_t>((iptr[col][0] * ia256 + b_term) >> 8);
+              iptr[col][1] = static_cast<uint8_t>((iptr[col][1] * ia256 + g_term) >> 8);
+              iptr[col][2] = static_cast<uint8_t>((iptr[col][2] * ia256 + r_term) >> 8);
             }
           }
         }
@@ -200,61 +205,38 @@ void draw_obb(cv::Mat &image, const yolo::FrameResult &result, const VisualizeOp
   }
 }
 
-cv::Mat depth_to_raw_mat(const yolo::DepthResult &depth) {
+cv::Mat depth_to_raw_view(const yolo::DepthResult &depth) {
   if (depth.width <= 0 || depth.height <= 0 ||
       depth.data.size() < static_cast<size_t>(depth.width) * depth.height) {
     return cv::Mat();
   }
-  cv::Mat mat(depth.height, depth.width, CV_32FC1);
-  std::memcpy(mat.data, depth.data.data(),
-              static_cast<size_t>(depth.width) * depth.height * sizeof(float));
-  return mat;
+  return cv::Mat(depth.height, depth.width, CV_32FC1, const_cast<float *>(depth.data.data()));
+}
+
+cv::Mat depth_mat_to_color(const cv::Mat &depth_32f,
+                           const VisualizeOptions &opts = VisualizeOptions()) {
+  if (depth_32f.empty()) return cv::Mat();
+  double dmin = opts.depth_min;
+  double dmax = opts.depth_max;
+  if (!(dmax > dmin)) {
+    cv::minMaxLoc(depth_32f, &dmin, &dmax);
+    if (!(dmax > dmin) || !std::isfinite(dmin) || !std::isfinite(dmax)) {
+      dmin = 0.0;
+      dmax = 1.0;
+    }
+  }
+  const double scale = 255.0 / (dmax - dmin);
+  const double shift = -dmin * scale;
+  cv::Mat norm_u8;
+  depth_32f.convertTo(norm_u8, CV_8UC1, scale, shift);
+  cv::Mat color_bgr;
+  cv::applyColorMap(norm_u8, color_bgr, opts.depth_colormap);
+  return color_bgr;
 }
 
 cv::Mat depth_to_color_mat(const yolo::DepthResult &depth,
                            const VisualizeOptions &opts = VisualizeOptions()) {
-  if (depth.width <= 0 || depth.height <= 0 ||
-      depth.data.size() < static_cast<size_t>(depth.width) * depth.height) {
-    return cv::Mat();
-  }
-
-  float dmin = opts.depth_min;
-  float dmax = opts.depth_max;
-  if (!(dmax > dmin)) {
-    dmin = std::numeric_limits<float>::max();
-    dmax = std::numeric_limits<float>::lowest();
-    for (float v : depth.data) {
-      if (std::isfinite(v)) {
-        dmin = std::min(dmin, v);
-        dmax = std::max(dmax, v);
-      }
-    }
-    if (!(dmax > dmin)) {
-      dmin = 0.0f;
-      dmax = 1.0f;
-    }
-  }
-
-  float inv_range = 255.0f / (dmax - dmin);
-  cv::Mat norm_u8(depth.height, depth.width, CV_8UC1);
-  for (int y = 0; y < depth.height; ++y) {
-    uint8_t *dst = norm_u8.ptr<uint8_t>(y);
-    const float *src = depth.data.data() + static_cast<size_t>(y) * depth.width;
-    for (int x = 0; x < depth.width; ++x) {
-      float v = src[x];
-      if (!std::isfinite(v)) {
-        dst[x] = 0;
-      } else {
-        float scaled = (v - dmin) * inv_range;
-        scaled = std::max(0.0f, std::min(255.0f, scaled));
-        dst[x] = static_cast<uint8_t>(scaled + 0.5f);
-      }
-    }
-  }
-
-  cv::Mat color_bgr;
-  cv::applyColorMap(norm_u8, color_bgr, opts.depth_colormap);
-  return color_bgr;
+  return depth_mat_to_color(depth_to_raw_view(depth), opts);
 }
 
 void draw_frame_result(cv::Mat &image, const yolo::FrameResult &result,
@@ -279,6 +261,36 @@ void draw_frame_result(cv::Mat &image, const yolo::FrameResult &result,
   } else {
     draw_detect_or_seg_or_pose(image, result, opts);
   }
+}
+
+constexpr int kGridTileW = 480;
+constexpr int kGridTileH = 270;
+
+cv::Mat build_camera_grid(const std::vector<cv::Mat> &cams) {
+  static const char *kCamTitles[kNumCameras] = {
+      "1: FRONT_120", "2: LEFT_FRONT",  "3: LEFT_REAR",
+      "4: REAR",      "5: RIGHT_FRONT", "6: RIGHT_REAR"};
+  constexpr int kRows = 3;
+  constexpr int kCols = 2;
+
+  cv::Mat grid(kRows * kGridTileH, kCols * kGridTileW, CV_8UC3, cv::Scalar(24, 24, 24));
+  for (int c = 0; c < kNumCameras && c < static_cast<int>(cams.size()); ++c) {
+    if (cams[c].empty()) continue;
+    int r = c / kCols;
+    int col = c % kCols;
+    cv::Mat roi = grid(cv::Rect(col * kGridTileW, r * kGridTileH, kGridTileW, kGridTileH));
+    if (cams[c].cols == kGridTileW && cams[c].rows == kGridTileH) {
+      cams[c].copyTo(roi);
+    } else {
+      cv::resize(cams[c], roi, cv::Size(kGridTileW, kGridTileH), 0, 0, cv::INTER_AREA);
+    }
+    cv::rectangle(roi, cv::Point(0, 0), cv::Point(185, 24), cv::Scalar(15, 15, 15), -1);
+    cv::putText(roi, kCamTitles[c], cv::Point(6, 17), cv::FONT_HERSHEY_SIMPLEX, 0.55,
+                cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
+    cv::rectangle(roi, cv::Point(0, 0), cv::Point(kGridTileW - 1, kGridTileH - 1),
+                  cv::Scalar(70, 70, 70), 1);
+  }
+  return grid;
 }
 
 struct ModelSlotConfig {
@@ -544,6 +556,13 @@ class YoloDetectNode {
         combined_pubs_.push_back(
             nh_.advertise<sensor_msgs::Image>("combined_result_" + std::to_string(c + 1), 1));
       }
+      combined_grid_pub_ = nh_.advertise<sensor_msgs::Image>("combined_grid", 1);
+    }
+    for (const auto &slot : slots_) {
+      if (slot->cfg.model.task == yolo::TaskType::Depth) {
+        depth_grid_pub_ = nh_.advertise<sensor_msgs::Image>("depth_grid", 1);
+        break;
+      }
     }
 
     // 初始化六个图像主题的订阅者，订阅的是压缩图像类型
@@ -579,6 +598,7 @@ class YoloDetectNode {
                 const sensor_msgs::CompressedImageConstPtr &img5,
                 const sensor_msgs::CompressedImageConstPtr &img6) {
     if (!is_ok()) return;
+    const auto t_cb_start = std::chrono::steady_clock::now();
 
     const std::vector<sensor_msgs::CompressedImageConstPtr> input_images = {
         img1, img2, img3, img4, img5, img6};
@@ -609,6 +629,7 @@ class YoloDetectNode {
       ROS_WARN("Received %zu images instead of %d", images.size(), kNumCameras);
       return;
     }
+    const auto t_decoded = std::chrono::steady_clock::now();
 
     // 共享 GPU 图像上传：6 路原始 BGR8 图像仅上传一次，所有并发模型直接共享显存指针
     std::vector<yolo::Image> yoloimages;
@@ -630,6 +651,7 @@ class YoloDetectNode {
       ROS_ERROR("Shared upload stream synchronize failed.");
       return;
     }
+    const auto t_uploaded = std::chrono::steady_clock::now();
 
     // 并发派发到所有模型（单模型或 N 模型独立线程 + 独立 CUDA Stream 并行）
     std::vector<std::vector<std::shared_future<yolo::FrameResult>>> all_futures(slots_.size());
@@ -645,6 +667,7 @@ class YoloDetectNode {
         all_results[s].push_back(all_futures[s][c].get());
       }
     }
+    const auto t_inferred = std::chrono::steady_clock::now();
 
     // 按需准备落盘目录（毫秒级时间戳 + 线程安全 localtime_r）
     std::string base_output_dir;
@@ -680,7 +703,13 @@ class YoloDetectNode {
       if (slot->cfg.model.task != yolo::TaskType::Depth) ++non_depth_slots;
     }
 
-    // 逐模型可视化与 ROS 发布
+    const bool need_combined_grid =
+        combine_overlay_ && combined_grid_pub_ && combined_grid_pub_.getNumSubscribers() > 0;
+    const bool need_depth_grid = depth_grid_pub_ && depth_grid_pub_.getNumSubscribers() > 0;
+    std::vector<cv::Mat> combined_grid_frames(need_combined_grid ? kNumCameras : 0);
+    std::vector<cv::Mat> depth_grid_frames(need_depth_grid ? kNumCameras : 0);
+
+    // 逐模型按需可视化与 ROS 发布（无订阅且不落盘时跳过无用 CPU 拷贝与绘制）
     for (size_t s = 0; s < slots_.size(); ++s) {
       const auto &slot = slots_[s];
       const auto &cfg = slot->cfg;
@@ -700,29 +729,53 @@ class YoloDetectNode {
         const auto &header = input_images[c]->header;
 
         if (cfg.model.task == yolo::TaskType::Depth) {
-          if (res.depth) {
-            // 1. 发布原始 32FC1 米制深度图
-            cv::Mat raw_depth = depth_to_raw_mat(*res.depth);
-            if (!raw_depth.empty()) {
-              sensor_msgs::ImagePtr raw_msg =
-                  cv_bridge::CvImage(header, sensor_msgs::image_encodings::TYPE_32FC1, raw_depth)
-                      .toImageMsg();
-              slot->depth_raw_pubs[c].publish(raw_msg);
-            }
-            // 2. 发布伪彩色深度可视化图
-            cv::Mat color_depth = depth_to_color_mat(*res.depth, cfg.vis);
+          if (!res.depth) continue;
+          const bool need_raw = slot->depth_raw_pubs[c].getNumSubscribers() > 0;
+          const bool need_vis = !slot_save_dir.empty() || slot->vis_pubs[c].getNumSubscribers() > 0;
+          if (!need_raw && !need_vis && !need_depth_grid) continue;
+
+          cv::Mat raw_view = depth_to_raw_view(*res.depth);
+          if (raw_view.empty()) continue;
+
+          if (need_raw) {
+            sensor_msgs::ImagePtr raw_msg =
+                cv_bridge::CvImage(header, sensor_msgs::image_encodings::TYPE_32FC1, raw_view)
+                    .toImageMsg();
+            slot->depth_raw_pubs[c].publish(raw_msg);
+          }
+          if (need_vis) {
+            cv::Mat color_depth = depth_mat_to_color(raw_view, cfg.vis);
             if (!color_depth.empty()) {
               if (!slot_save_dir.empty()) {
                 std::string fn = slot_save_dir + "/depth_vis_camera" + std::to_string(c + 1) + ".jpg";
                 cv::imwrite(fn, color_depth);
               }
-              sensor_msgs::ImagePtr vis_msg =
-                  cv_bridge::CvImage(header, sensor_msgs::image_encodings::BGR8, color_depth)
-                      .toImageMsg();
-              slot->vis_pubs[c].publish(vis_msg);
+              if (slot->vis_pubs[c].getNumSubscribers() > 0) {
+                sensor_msgs::ImagePtr vis_msg =
+                    cv_bridge::CvImage(header, sensor_msgs::image_encodings::BGR8, color_depth)
+                        .toImageMsg();
+                slot->vis_pubs[c].publish(vis_msg);
+              }
+              if (need_depth_grid) depth_grid_frames[c] = color_depth;
             }
+          } else if (need_depth_grid) {
+            // 仅订阅 depth_grid 时先缩略到拼图尺寸再做伪彩（像素量降为 1/11）
+            cv::Mat small_depth;
+            cv::resize(raw_view, small_depth, cv::Size(kGridTileW, kGridTileH), 0, 0,
+                       cv::INTER_AREA);
+            depth_grid_frames[c] = depth_mat_to_color(small_depth, cfg.vis);
           }
         } else {
+          const bool need_vis_pub = slot->vis_pubs[c].getNumSubscribers() > 0;
+          const bool need_single_combined_pub =
+              combine_overlay_ && !combined_pubs_.empty() && non_depth_slots == 1 &&
+              combined_pubs_[c].getNumSubscribers() > 0;
+          const bool need_single_combined_grid = non_depth_slots == 1 && need_combined_grid;
+          if (slot_save_dir.empty() && !need_vis_pub && !need_single_combined_pub &&
+              !need_single_combined_grid) {
+            continue;
+          }
+
           cv::Mat vis_img = images[c].clone();
           draw_frame_result(vis_img, res, cfg.vis);
           if (!slot_save_dir.empty()) {
@@ -730,12 +783,14 @@ class YoloDetectNode {
                 slot_save_dir + "/detection_result_camera" + std::to_string(c + 1) + ".jpg";
             cv::imwrite(fn, vis_img);
           }
-          sensor_msgs::ImagePtr img_msg =
-              cv_bridge::CvImage(header, sensor_msgs::image_encodings::BGR8, vis_img).toImageMsg();
-          slot->vis_pubs[c].publish(img_msg);
-          if (combine_overlay_ && !combined_pubs_.empty() && non_depth_slots == 1) {
-            combined_pubs_[c].publish(img_msg);
+          if (need_vis_pub || need_single_combined_pub) {
+            sensor_msgs::ImagePtr img_msg =
+                cv_bridge::CvImage(header, sensor_msgs::image_encodings::BGR8, vis_img)
+                    .toImageMsg();
+            if (need_vis_pub) slot->vis_pubs[c].publish(img_msg);
+            if (need_single_combined_pub) combined_pubs_[c].publish(img_msg);
           }
+          if (need_single_combined_grid) combined_grid_frames[c] = vis_img;
         }
       }
     }
@@ -743,18 +798,49 @@ class YoloDetectNode {
     // 多非深度任务叠加输出（或仅深度任务时输出原始 RGB 到 combined_result_1..6）
     if (combine_overlay_ && !combined_pubs_.empty() && non_depth_slots != 1) {
       for (int c = 0; c < kNumCameras; ++c) {
+        const bool need_cam_pub = combined_pubs_[c].getNumSubscribers() > 0;
+        if (!need_cam_pub && !need_combined_grid) continue;
         cv::Mat combined = images[c].clone();
         for (size_t s = 0; s < slots_.size(); ++s) {
           if (slots_[s]->cfg.model.task == yolo::TaskType::Depth) continue;
           draw_frame_result(combined, all_results[s][c], slots_[s]->cfg.vis);
         }
-        sensor_msgs::ImagePtr combined_msg =
-            cv_bridge::CvImage(input_images[c]->header, sensor_msgs::image_encodings::BGR8,
-                               combined)
-                .toImageMsg();
-        combined_pubs_[c].publish(combined_msg);
+        if (need_cam_pub) {
+          sensor_msgs::ImagePtr combined_msg =
+              cv_bridge::CvImage(input_images[c]->header, sensor_msgs::image_encodings::BGR8,
+                                 combined)
+                  .toImageMsg();
+          combined_pubs_[c].publish(combined_msg);
+        }
+        if (need_combined_grid) combined_grid_frames[c] = combined;
       }
     }
+
+    // 按需发布 3x2 六路拼图供 RViz 左右分屏全景展示
+    if (need_combined_grid) {
+      cv::Mat grid = build_camera_grid(combined_grid_frames);
+      combined_grid_pub_.publish(
+          cv_bridge::CvImage(input_images[0]->header, sensor_msgs::image_encodings::BGR8, grid)
+              .toImageMsg());
+    }
+    if (need_depth_grid) {
+      cv::Mat grid = build_camera_grid(depth_grid_frames);
+      depth_grid_pub_.publish(
+          cv_bridge::CvImage(input_images[0]->header, sensor_msgs::image_encodings::BGR8, grid)
+              .toImageMsg());
+    }
+
+    const auto t_done = std::chrono::steady_clock::now();
+    auto ms = [](const auto &a, const auto &b) {
+      return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    double total_ms = ms(t_cb_start, t_done);
+    ROS_INFO_THROTTLE(2.0,
+                      "[6-Cam Perf] models=%zu decode=%.1fms upload=%.1fms infer=%.1fms "
+                      "vis_pub=%.1fms total=%.1fms (%.1f fps)",
+                      slots_.size(), ms(t_cb_start, t_decoded), ms(t_decoded, t_uploaded),
+                      ms(t_uploaded, t_inferred), ms(t_inferred, t_done), total_ms,
+                      total_ms > 0.0 ? 1000.0 / total_ms : 0.0);
   }
 
  private:
@@ -779,6 +865,8 @@ class YoloDetectNode {
   std::vector<std::unique_ptr<trt::Memory<uint8_t>>> shared_gpu_inputs_;
   cudaStream_t upload_stream_ = nullptr;
   std::vector<ros::Publisher> combined_pubs_;
+  ros::Publisher combined_grid_pub_;
+  ros::Publisher depth_grid_pub_;
 
   bool save_output_ = false;
   bool combine_overlay_ = false;
