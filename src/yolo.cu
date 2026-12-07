@@ -17,7 +17,7 @@
 namespace yolo {
 
 // ============================================================================
-// 1. Common CUDA Macros, Host Helpers & Preprocessing
+// 1. Common CUDA Helpers, Affine Letterbox & Tensor Layout
 // ============================================================================
 
 #define YOLO_GPU_BLOCK_THREADS 512
@@ -45,13 +45,20 @@ constexpr int kNumBoxElement = 8;
 constexpr int kMaxImageBoxes = 1024;
 constexpr size_t kBoxArrayStride = 1 + static_cast<size_t>(kMaxImageBoxes) * kNumBoxElement;
 
-// Packed GPU affine header layout inside each preprocess buffer:
-//   [0..31]  : d2i[6] (24 bytes, padded to 32)
-//   [32..63] : i2d[6] (24 bytes, padded to 32)
-//   [64..]   : optional raw BGR8 image bytes (only when image.gpu_bgrptr == nullptr)
+// Packed 64-byte affine header inside each per-image GPU preprocess buffer:
+//   [0..31]  : d2i[6] (network -> image)
+//   [32..63] : i2d[6] (image -> network)
+//   [64..]   : optional raw BGR8 bytes (only when image.gpu_bgrptr == nullptr)
 constexpr size_t kAffineD2IOffset = 0;
 constexpr size_t kAffineI2DOffset = 32;
 constexpr size_t kAffineHeaderBytes = 64;
+
+enum class DecodeMode : int {
+  V5 = 0,     // [cx, cy, w, h, obj, cls...] (YOLOv3 / YOLOv5)
+  V8 = 1,     // [cx, cy, w, h, cls..., extra...] (YOLOv8 / YOLO11 / YOLO12 / YOLO13)
+  V26 = 2,    // End-to-End NMS-free [box4, conf, cls, extra...] (YOLOv10 / YOLO26)
+  Dense = 3,  // Dense metric depth map [B, 1, H, W] (YOLO26-Depth)
+};
 
 template <typename T>
 inline T host_min(T a, T b) {
@@ -72,8 +79,8 @@ inline std::string to_lower_str(std::string s) {
 
 inline dim3 make_grid_dims(int num_jobs) {
   if (num_jobs <= 0) return dim3(0);
-  int num_block_threads = num_jobs < YOLO_GPU_BLOCK_THREADS ? num_jobs : YOLO_GPU_BLOCK_THREADS;
-  return dim3((num_jobs + num_block_threads - 1) / num_block_threads);
+  int block_threads = num_jobs < YOLO_GPU_BLOCK_THREADS ? num_jobs : YOLO_GPU_BLOCK_THREADS;
+  return dim3((num_jobs + block_threads - 1) / block_threads);
 }
 
 inline dim3 make_block_dims(int num_jobs) {
@@ -81,38 +88,19 @@ inline dim3 make_block_dims(int num_jobs) {
   return dim3(num_jobs < YOLO_GPU_BLOCK_THREADS ? num_jobs : YOLO_GPU_BLOCK_THREADS);
 }
 
-enum class NormType : int { None = 0, MeanStd = 1, AlphaBeta = 2 };
-enum class ChannelType : int { None = 0, SwapRB = 1 };
-
-struct Norm {
-  float mean[3] = {0.0f, 0.0f, 0.0f};
-  float std[3] = {1.0f, 1.0f, 1.0f};
-  float alpha = 1.0f;
-  float beta = 0.0f;
-  NormType type = NormType::None;
-  ChannelType channel_type = ChannelType::None;
-
-  static Norm alpha_beta(float alpha_val, float beta_val = 0.0f,
-                         ChannelType ch_type = ChannelType::None) {
-    Norm out;
-    out.type = NormType::AlphaBeta;
-    out.alpha = alpha_val;
-    out.beta = beta_val;
-    out.channel_type = ch_type;
-    return out;
-  }
-
-  static Norm None() { return Norm(); }
-};
+DecodeMode resolve_decode_mode(ModelVersion version, TaskType task) {
+  if (task == TaskType::Depth) return DecodeMode::Dense;
+  if (version == ModelVersion::V3 || version == ModelVersion::V5) return DecodeMode::V5;
+  if (version == ModelVersion::V10 || version == ModelVersion::V26) return DecodeMode::V26;
+  return DecodeMode::V8;
+}
 
 struct AffineMatrix {
   float i2d[6];  // image to network, 2x3 matrix
   float d2i[6];  // network to image, 2x3 matrix
 
   void compute(int src_w, int src_h, int dst_w, int dst_h) {
-    float scale_x = static_cast<float>(dst_w) / static_cast<float>(src_w);
-    float scale_y = static_cast<float>(dst_h) / static_cast<float>(src_h);
-    float scale = host_min(scale_x, scale_y);
+    float scale = host_min(static_cast<float>(dst_w) / src_w, static_cast<float>(dst_h) / src_h);
     i2d[0] = scale;
     i2d[1] = 0.0f;
     i2d[2] = -scale * src_w * 0.5f + dst_w * 0.5f + scale * 0.5f - 0.5f;
@@ -120,65 +108,34 @@ struct AffineMatrix {
     i2d[4] = scale;
     i2d[5] = -scale * src_h * 0.5f + dst_h * 0.5f + scale * 0.5f - 0.5f;
 
-    double D = static_cast<double>(i2d[0]) * i2d[4] - static_cast<double>(i2d[1]) * i2d[3];
-    D = D != 0.0 ? 1.0 / D : 0.0;
-    double A11 = i2d[4] * D;
-    double A22 = i2d[0] * D;
-    double A12 = -i2d[1] * D;
-    double A21 = -i2d[3] * D;
-    double b1 = -A11 * i2d[2] - A12 * i2d[5];
-    double b2 = -A21 * i2d[2] - A22 * i2d[5];
-
-    d2i[0] = static_cast<float>(A11);
-    d2i[1] = static_cast<float>(A12);
-    d2i[2] = static_cast<float>(b1);
-    d2i[3] = static_cast<float>(A21);
-    d2i[4] = static_cast<float>(A22);
-    d2i[5] = static_cast<float>(b2);
+    double inv_scale = (scale != 0.0f) ? (1.0 / static_cast<double>(scale)) : 0.0;
+    d2i[0] = static_cast<float>(inv_scale);
+    d2i[1] = 0.0f;
+    d2i[2] = static_cast<float>(-inv_scale * i2d[2]);
+    d2i[3] = 0.0f;
+    d2i[4] = static_cast<float>(inv_scale);
+    d2i[5] = static_cast<float>(-inv_scale * i2d[5]);
   }
 };
 
 struct TensorLayoutInfo {
   int num_anchors = 0;
   int channel_dim = 0;
-  bool channel_first = false;  // true: [B, C, N], false: [B, N, C]
+  bool channel_first = false;  // true: native [B, C, N], false: transposed/E2E [B, N, C]
 };
 
-bool resolve_3d_layout(const std::vector<int> &dims, OutputLayout requested, HeadType head,
-                       TensorLayoutInfo &out) {
+bool resolve_3d_layout(const std::vector<int> &dims, DecodeMode mode, TensorLayoutInfo &out) {
   if (dims.size() != 3 || dims[1] <= 0 || dims[2] <= 0) return false;
-  if (requested == OutputLayout::AnchorFirst) {
-    out.num_anchors = dims[1];
-    out.channel_dim = dims[2];
-    out.channel_first = false;
-    return true;
-  }
-  if (requested == OutputLayout::ChannelFirst) {
-    out.channel_dim = dims[1];
-    out.num_anchors = dims[2];
-    out.channel_first = true;
-    return true;
-  }
-  if (head == HeadType::V26 || head == HeadType::V5 || head == HeadType::X) {
-    out.num_anchors = dims[1];
-    out.channel_dim = dims[2];
-    out.channel_first = false;
-  } else if (dims[1] < dims[2]) {
-    out.channel_dim = dims[1];
-    out.num_anchors = dims[2];
-    out.channel_first = true;
-  } else {
-    out.num_anchors = dims[1];
-    out.channel_dim = dims[2];
-    out.channel_first = false;
-  }
+  out.channel_first = (mode == DecodeMode::V8 && dims[1] < dims[2]);
+  out.num_anchors = out.channel_first ? dims[2] : dims[1];
+  out.channel_dim = out.channel_first ? dims[1] : dims[2];
   return true;
 }
 
-__host__ __device__ inline void affine_project(const float *matrix, float x, float y, float *ox,
+__host__ __device__ inline void affine_project(const float *m, float x, float y, float *ox,
                                                float *oy) {
-  *ox = matrix[0] * x + matrix[1] * y + matrix[2];
-  *oy = matrix[3] * x + matrix[4] * y + matrix[5];
+  *ox = m[0] * x + m[1] * y + m[2];
+  *oy = m[3] * x + m[4] * y + m[5];
 }
 
 __device__ inline float read_tensor_3d(const float *predict, int pos, int ch, int num_anchors,
@@ -190,35 +147,31 @@ __device__ inline float read_tensor_3d(const float *predict, int pos, int ch, in
 // 2. CUDA Kernels (Preprocess, Decode, NMS, Mask, Keypoint, Depth)
 // ============================================================================
 
+// Standard Ultralytics YOLO Letterbox: bilinear + pad 114 + BGR->RGB + /255 + HWC->CHW
 __global__ void warp_affine_bilinear_and_normalize_plane_kernel(
     const uint8_t *src, int src_line_size, int src_width, int src_height, float *dst,
-    int dst_width, int dst_height, uint8_t const_value_st, const float *warp_affine_matrix_2_3,
-    Norm norm) {
+    int dst_width, int dst_height, const float *d2i) {
   int dx = blockDim.x * blockIdx.x + threadIdx.x;
   int dy = blockDim.y * blockIdx.y + threadIdx.y;
   if (dx >= dst_width || dy >= dst_height) return;
 
-  float src_x =
-      warp_affine_matrix_2_3[0] * dx + warp_affine_matrix_2_3[1] * dy + warp_affine_matrix_2_3[2];
-  float src_y =
-      warp_affine_matrix_2_3[3] * dx + warp_affine_matrix_2_3[4] * dy + warp_affine_matrix_2_3[5];
-  float c0, c1, c2;
+  constexpr uint8_t kPad = 114;
+  constexpr float kInv255 = 1.0f / 255.0f;
+  float src_x = d2i[0] * dx + d2i[1] * dy + d2i[2];
+  float src_y = d2i[3] * dx + d2i[4] * dy + d2i[5];
+  float c0 = kPad, c1 = kPad, c2 = kPad;
 
-  if (src_x <= -1 || src_x >= src_width || src_y <= -1 || src_y >= src_height) {
-    c0 = c1 = c2 = const_value_st;
-  } else {
+  if (src_x > -1.0f && src_x < src_width && src_y > -1.0f && src_y < src_height) {
     int y_low = static_cast<int>(floorf(src_y));
     int x_low = static_cast<int>(floorf(src_x));
     int y_high = y_low + 1;
     int x_high = x_low + 1;
 
-    uint8_t const_value[3] = {const_value_st, const_value_st, const_value_st};
-    float ly = src_y - y_low;
-    float lx = src_x - x_low;
-    float hy = 1.0f - ly;
-    float hx = 1.0f - lx;
+    uint8_t pad_px[3] = {kPad, kPad, kPad};
+    float ly = src_y - y_low, lx = src_x - x_low;
+    float hy = 1.0f - ly, hx = 1.0f - lx;
     float w1 = hy * hx, w2 = hy * lx, w3 = ly * hx, w4 = ly * lx;
-    const uint8_t *v1 = const_value, *v2 = const_value, *v3 = const_value, *v4 = const_value;
+    const uint8_t *v1 = pad_px, *v2 = pad_px, *v3 = pad_px, *v4 = pad_px;
     if (y_low >= 0) {
       if (x_low >= 0) v1 = src + y_low * src_line_size + x_low * 3;
       if (x_high < src_width) v2 = src + y_low * src_line_size + x_high * 3;
@@ -233,174 +186,146 @@ __global__ void warp_affine_bilinear_and_normalize_plane_kernel(
     c2 = floorf(w1 * v1[2] + w2 * v2[2] + w3 * v3[2] + w4 * v4[2] + 0.5f);
   }
 
-  if (norm.channel_type == ChannelType::SwapRB) {
-    float t = c2;
-    c2 = c0;
-    c0 = t;
-  }
-
-  if (norm.type == NormType::MeanStd) {
-    c0 = (c0 * norm.alpha - norm.mean[0]) / norm.std[0];
-    c1 = (c1 * norm.alpha - norm.mean[1]) / norm.std[1];
-    c2 = (c2 * norm.alpha - norm.mean[2]) / norm.std[2];
-  } else if (norm.type == NormType::AlphaBeta) {
-    c0 = c0 * norm.alpha + norm.beta;
-    c1 = c1 * norm.alpha + norm.beta;
-    c2 = c2 * norm.alpha + norm.beta;
-  }
-
   int area = dst_width * dst_height;
-  float *pdst_c0 = dst + dy * dst_width + dx;
-  *pdst_c0 = c0;
-  *(pdst_c0 + area) = c1;
-  *(pdst_c0 + area * 2) = c2;
+  float *pdst = dst + dy * dst_width + dx;
+  pdst[0] = c2 * kInv255;         // R
+  pdst[area] = c1 * kInv255;      // G
+  pdst[area * 2] = c0 * kInv255;  // B
 }
 
-// V3 / V5 / X Detect: [cx, cy, w, h, obj, cls_0..cls_{nc-1}]
+// V3 / V5 Detect: [cx, cy, w, h, obj, cls_0..cls_{nc-1}]
 __global__ void decode_aabb_v5_kernel(const float *predict, int num_anchors, int num_classes,
-                                      int channel_dim, bool channel_first,
-                                      float confidence_threshold, const float *invert_affine_matrix,
+                                      int channel_dim, float confidence_threshold, const float *d2i,
                                       float *parray, int max_image_boxes) {
-  int position = blockDim.x * blockIdx.x + threadIdx.x;
-  if (position >= num_anchors) return;
+  int pos = blockDim.x * blockIdx.x + threadIdx.x;
+  if (pos >= num_anchors) return;
 
-  float objectness = read_tensor_3d(predict, position, 4, num_anchors, channel_dim, channel_first);
-  if (objectness < confidence_threshold) return;
+  const float *row = predict + pos * channel_dim;
+  float obj = row[4];
+  if (obj < confidence_threshold) return;
 
-  float confidence = read_tensor_3d(predict, position, 5, num_anchors, channel_dim, channel_first);
+  float conf = row[5];
   int label = 0;
   for (int i = 1; i < num_classes; ++i) {
-    float c = read_tensor_3d(predict, position, 5 + i, num_anchors, channel_dim, channel_first);
-    if (c > confidence) {
-      confidence = c;
+    if (row[5 + i] > conf) {
+      conf = row[5 + i];
       label = i;
     }
   }
-  confidence *= objectness;
-  if (confidence < confidence_threshold) return;
+  conf *= obj;
+  if (conf < confidence_threshold) return;
 
   int index = static_cast<int>(atomicAdd(parray, 1.0f));
   if (index >= max_image_boxes) return;
 
-  float cx = read_tensor_3d(predict, position, 0, num_anchors, channel_dim, channel_first);
-  float cy = read_tensor_3d(predict, position, 1, num_anchors, channel_dim, channel_first);
-  float w = read_tensor_3d(predict, position, 2, num_anchors, channel_dim, channel_first);
-  float h = read_tensor_3d(predict, position, 3, num_anchors, channel_dim, channel_first);
+  float cx = row[0], cy = row[1], w = row[2], h = row[3];
   float left = cx - w * 0.5f, top = cy - h * 0.5f, right = cx + w * 0.5f, bottom = cy + h * 0.5f;
-  affine_project(invert_affine_matrix, left, top, &left, &top);
-  affine_project(invert_affine_matrix, right, bottom, &right, &bottom);
+  affine_project(d2i, left, top, &left, &top);
+  affine_project(d2i, right, bottom, &right, &bottom);
 
   float *pout = parray + 1 + index * kNumBoxElement;
   pout[0] = left;
   pout[1] = top;
   pout[2] = right;
   pout[3] = bottom;
-  pout[4] = confidence;
+  pout[4] = conf;
   pout[5] = static_cast<float>(label);
   pout[6] = 1.0f;
-  pout[7] = static_cast<float>(position);
+  pout[7] = static_cast<float>(pos);
 }
 
-// V8 / V11 / V12 / V13 Shared AABB Decode (Detect, Segment, Pose): [cx, cy, w, h, cls..., extra...]
+// V8 / V11 / V12 / V13 Shared AABB Decode (Detect / Segment / Pose): [cx, cy, w, h, cls..., extra]
 __global__ void decode_aabb_v8_kernel(const float *predict, int num_anchors, int num_classes,
                                       int channel_dim, bool channel_first,
-                                      float confidence_threshold, const float *invert_affine_matrix,
-                                      float *parray, int max_image_boxes) {
-  int position = blockDim.x * blockIdx.x + threadIdx.x;
-  if (position >= num_anchors) return;
+                                      float confidence_threshold, const float *d2i, float *parray,
+                                      int max_image_boxes) {
+  int pos = blockDim.x * blockIdx.x + threadIdx.x;
+  if (pos >= num_anchors) return;
 
-  float confidence = read_tensor_3d(predict, position, 4, num_anchors, channel_dim, channel_first);
+  float conf = read_tensor_3d(predict, pos, 4, num_anchors, channel_dim, channel_first);
   int label = 0;
   for (int i = 1; i < num_classes; ++i) {
-    float c = read_tensor_3d(predict, position, 4 + i, num_anchors, channel_dim, channel_first);
-    if (c > confidence) {
-      confidence = c;
+    float c = read_tensor_3d(predict, pos, 4 + i, num_anchors, channel_dim, channel_first);
+    if (c > conf) {
+      conf = c;
       label = i;
     }
   }
-  if (confidence < confidence_threshold) return;
+  if (conf < confidence_threshold) return;
 
   int index = static_cast<int>(atomicAdd(parray, 1.0f));
   if (index >= max_image_boxes) return;
 
-  float cx = read_tensor_3d(predict, position, 0, num_anchors, channel_dim, channel_first);
-  float cy = read_tensor_3d(predict, position, 1, num_anchors, channel_dim, channel_first);
-  float w = read_tensor_3d(predict, position, 2, num_anchors, channel_dim, channel_first);
-  float h = read_tensor_3d(predict, position, 3, num_anchors, channel_dim, channel_first);
+  float cx = read_tensor_3d(predict, pos, 0, num_anchors, channel_dim, channel_first);
+  float cy = read_tensor_3d(predict, pos, 1, num_anchors, channel_dim, channel_first);
+  float w = read_tensor_3d(predict, pos, 2, num_anchors, channel_dim, channel_first);
+  float h = read_tensor_3d(predict, pos, 3, num_anchors, channel_dim, channel_first);
   float left = cx - w * 0.5f, top = cy - h * 0.5f, right = cx + w * 0.5f, bottom = cy + h * 0.5f;
-  affine_project(invert_affine_matrix, left, top, &left, &top);
-  affine_project(invert_affine_matrix, right, bottom, &right, &bottom);
+  affine_project(d2i, left, top, &left, &top);
+  affine_project(d2i, right, bottom, &right, &bottom);
 
   float *pout = parray + 1 + index * kNumBoxElement;
   pout[0] = left;
   pout[1] = top;
   pout[2] = right;
   pout[3] = bottom;
-  pout[4] = confidence;
+  pout[4] = conf;
   pout[5] = static_cast<float>(label);
   pout[6] = 1.0f;
-  pout[7] = static_cast<float>(position);
+  pout[7] = static_cast<float>(pos);
 }
 
-// V10 / V26 End2End Shared AABB Decode (Detect, Segment, Pose): [x1, y1, x2, y2, conf, cls, ...]
+// V10 / V26 End2End Shared AABB Decode (Detect / Segment / Pose): [x1, y1, x2, y2, conf, cls, ...]
 __global__ void decode_aabb_e2e_kernel(const float *predict, int num_anchors, int channel_dim,
-                                       bool channel_first, float confidence_threshold,
-                                       const float *invert_affine_matrix, float *parray,
+                                       float confidence_threshold, const float *d2i, float *parray,
                                        int max_image_boxes) {
-  int position = blockDim.x * blockIdx.x + threadIdx.x;
-  if (position >= num_anchors) return;
+  int pos = blockDim.x * blockIdx.x + threadIdx.x;
+  if (pos >= num_anchors) return;
 
-  float confidence = read_tensor_3d(predict, position, 4, num_anchors, channel_dim, channel_first);
-  if (confidence < confidence_threshold) return;
-
-  int label = static_cast<int>(
-      read_tensor_3d(predict, position, 5, num_anchors, channel_dim, channel_first));
+  const float *row = predict + pos * channel_dim;
+  float conf = row[4];
+  if (conf < confidence_threshold) return;
 
   int index = static_cast<int>(atomicAdd(parray, 1.0f));
   if (index >= max_image_boxes) return;
 
-  float left = read_tensor_3d(predict, position, 0, num_anchors, channel_dim, channel_first);
-  float top = read_tensor_3d(predict, position, 1, num_anchors, channel_dim, channel_first);
-  float right = read_tensor_3d(predict, position, 2, num_anchors, channel_dim, channel_first);
-  float bottom = read_tensor_3d(predict, position, 3, num_anchors, channel_dim, channel_first);
-  affine_project(invert_affine_matrix, left, top, &left, &top);
-  affine_project(invert_affine_matrix, right, bottom, &right, &bottom);
+  float left = row[0], top = row[1], right = row[2], bottom = row[3];
+  affine_project(d2i, left, top, &left, &top);
+  affine_project(d2i, right, bottom, &right, &bottom);
 
   float *pout = parray + 1 + index * kNumBoxElement;
   pout[0] = left;
   pout[1] = top;
   pout[2] = right;
   pout[3] = bottom;
-  pout[4] = confidence;
-  pout[5] = static_cast<float>(label);
+  pout[4] = conf;
+  pout[5] = row[5];
   pout[6] = 1.0f;
-  pout[7] = static_cast<float>(position);
+  pout[7] = static_cast<float>(pos);
 }
 
-__device__ float box_iou(float aleft, float atop, float aright, float abottom, float bleft,
-                         float btop, float bright, float bbottom) {
-  float c_area = max(min(aright, bright) - max(aleft, bleft), 0.0f) *
-                 max(min(abottom, bbottom) - max(atop, btop), 0.0f);
+__device__ float box_iou(float al, float at, float ar, float ab, float bl, float bt, float br,
+                         float bb) {
+  float c_area = max(min(ar, br) - max(al, bl), 0.0f) * max(min(ab, bb) - max(at, bt), 0.0f);
   if (c_area == 0.0f) return 0.0f;
-  float a_area = max(0.0f, aright - aleft) * max(0.0f, abottom - atop);
-  float b_area = max(0.0f, bright - bleft) * max(0.0f, bbottom - btop);
+  float a_area = max(0.0f, ar - al) * max(0.0f, ab - at);
+  float b_area = max(0.0f, br - bl) * max(0.0f, bb - bt);
   return c_area / (a_area + b_area - c_area);
 }
 
 __global__ void fast_nms_aabb_kernel(float *bboxes, int max_image_boxes, float threshold) {
-  int position = blockDim.x * blockIdx.x + threadIdx.x;
+  int pos = blockDim.x * blockIdx.x + threadIdx.x;
   int count = min(static_cast<int>(*bboxes), max_image_boxes);
-  if (position >= count) return;
+  if (pos >= count) return;
 
-  float *pcurrent = bboxes + 1 + position * kNumBoxElement;
+  float *cur = bboxes + 1 + pos * kNumBoxElement;
   for (int i = 0; i < count; ++i) {
-    float *pitem = bboxes + 1 + i * kNumBoxElement;
-    if (i == position || pcurrent[5] != pitem[5]) continue;
-    if (pitem[4] >= pcurrent[4]) {
-      if (pitem[4] == pcurrent[4] && i < position) continue;
-      if (box_iou(pcurrent[0], pcurrent[1], pcurrent[2], pcurrent[3], pitem[0], pitem[1], pitem[2],
-                  pitem[3]) > threshold) {
-        pcurrent[6] = 0.0f;
+    float *item = bboxes + 1 + i * kNumBoxElement;
+    if (i == pos || cur[5] != item[5]) continue;
+    if (item[4] >= cur[4]) {
+      if (item[4] == cur[4] && i < pos) continue;
+      if (box_iou(cur[0], cur[1], cur[2], cur[3], item[0], item[1], item[2], item[3]) > threshold) {
+        cur[6] = 0.0f;
         return;
       }
     }
@@ -408,8 +333,7 @@ __global__ void fast_nms_aabb_kernel(float *bboxes, int max_image_boxes, float t
 }
 
 __device__ void obb_covariance(float w, float h, float r, float &a, float &b, float &c) {
-  float w2 = (w * w) / 12.0f;
-  float h2 = (h * h) / 12.0f;
+  float w2 = (w * w) / 12.0f, h2 = (h * h) / 12.0f;
   float cos_r = cosf(r), sin_r = sinf(r);
   float cos2 = cos_r * cos_r, sin2 = sin_r * sin_r;
   a = w2 * cos2 + h2 * sin2;
@@ -419,7 +343,7 @@ __device__ void obb_covariance(float w, float h, float r, float &a, float &b, fl
 
 __device__ float obb_probiou(float x1, float y1, float w1, float h1, float r1, float x2, float y2,
                              float w2, float h2, float r2) {
-  const float eps = 1e-7f;
+  constexpr float eps = 1e-7f;
   float a1, b1, c1, a2, b2, c2;
   obb_covariance(w1, h1, r1, a1, b1, c1);
   obb_covariance(w2, h2, r2, a2, b2, c2);
@@ -437,19 +361,19 @@ __device__ float obb_probiou(float x1, float y1, float w1, float h1, float r1, f
 }
 
 __global__ void fast_nms_obb_kernel(float *bboxes, int max_image_boxes, float threshold) {
-  int position = blockDim.x * blockIdx.x + threadIdx.x;
+  int pos = blockDim.x * blockIdx.x + threadIdx.x;
   int count = min(static_cast<int>(*bboxes), max_image_boxes);
-  if (position >= count) return;
+  if (pos >= count) return;
 
-  float *pcurrent = bboxes + 1 + position * kNumBoxElement;
+  float *cur = bboxes + 1 + pos * kNumBoxElement;
   for (int i = 0; i < count; ++i) {
-    float *pitem = bboxes + 1 + i * kNumBoxElement;
-    if (i == position || pcurrent[5] != pitem[5]) continue;
-    if (pitem[4] >= pcurrent[4]) {
-      if (pitem[4] == pcurrent[4] && i < position) continue;
-      if (obb_probiou(pcurrent[0], pcurrent[1], pcurrent[2], pcurrent[3], pcurrent[7], pitem[0],
-                      pitem[1], pitem[2], pitem[3], pitem[7]) > threshold) {
-        pcurrent[6] = 0.0f;
+    float *item = bboxes + 1 + i * kNumBoxElement;
+    if (i == pos || cur[5] != item[5]) continue;
+    if (item[4] >= cur[4]) {
+      if (item[4] == cur[4] && i < pos) continue;
+      if (obb_probiou(cur[0], cur[1], cur[2], cur[3], cur[7], item[0], item[1], item[2], item[3],
+                      item[7]) > threshold) {
+        cur[6] = 0.0f;
         return;
       }
     }
@@ -465,10 +389,8 @@ __global__ void decode_single_mask_kernel(const float *det_predict, int row_inde
   int dy = blockDim.y * blockIdx.y + threadIdx.y;
   if (dx >= mask_w || dy >= mask_h) return;
 
-  float sx = px1 + (dx + 0.5f) * (px2 - px1) / static_cast<float>(mask_w) - 0.5f;
-  float sy = py1 + (dy + 0.5f) * (py2 - py1) / static_cast<float>(mask_h) - 0.5f;
-  sx = fminf(fmaxf(sx, 0.0f), static_cast<float>(proto_w - 1));
-  sy = fminf(fmaxf(sy, 0.0f), static_cast<float>(proto_h - 1));
+  float sx = fminf(fmaxf(px1 + (dx + 0.5f) * (px2 - px1) / mask_w - 0.5f, 0.0f), proto_w - 1.0f);
+  float sy = fminf(fmaxf(py1 + (dy + 0.5f) * (py2 - py1) / mask_h - 0.5f, 0.0f), proto_h - 1.0f);
 
   int x0 = static_cast<int>(floorf(sx)), y0 = static_cast<int>(floorf(sy));
   int x1 = min(x0 + 1, proto_w - 1), y1 = min(y0 + 1, proto_h - 1);
@@ -480,19 +402,19 @@ __global__ void decode_single_mask_kernel(const float *det_predict, int row_inde
   for (int c = 0; c < proto_c; ++c) {
     float coeff = read_tensor_3d(det_predict, row_index, coeff_offset + c, num_anchors, channel_dim,
                                  channel_first);
-    const float *pplane = proto + c * proto_area;
-    sum += coeff * (w00 * pplane[y0 * proto_w + x0] + w01 * pplane[y0 * proto_w + x1] +
-                    w10 * pplane[y1 * proto_w + x0] + w11 * pplane[y1 * proto_w + x1]);
+    const float *p = proto + c * proto_area;
+    sum += coeff * (w00 * p[y0 * proto_w + x0] + w01 * p[y0 * proto_w + x1] +
+                    w10 * p[y1 * proto_w + x0] + w11 * p[y1 * proto_w + x1]);
   }
   int val = static_cast<int>((1.0f / (1.0f + expf(-sum))) * 255.0f + 0.5f);
   mask_out[dy * mask_w + dx] = static_cast<uint8_t>(min(max(val, 0), 255));
 }
 
+// Standard Ultralytics YOLO-Pose keypoints: K x (x, y, conf)
 __global__ void decode_pose_keypoints_kernel(const float *predict, int num_anchors, int channel_dim,
                                              bool channel_first, int kpt_offset, int num_keypoints,
-                                             int keypoint_dim, const float *invert_affine_matrix,
-                                             const float *parray, int max_image_boxes,
-                                             float *kpt_out) {
+                                             const float *d2i, const float *parray,
+                                             int max_image_boxes, float *kpt_out) {
   int box_idx = blockDim.x * blockIdx.x + threadIdx.x;
   int count = min(static_cast<int>(*parray), max_image_boxes);
   if (box_idx >= count) return;
@@ -500,118 +422,105 @@ __global__ void decode_pose_keypoints_kernel(const float *predict, int num_ancho
   const float *pbox = parray + 1 + box_idx * kNumBoxElement;
   if (pbox[6] == 0.0f) return;
 
-  int row_index = static_cast<int>(pbox[7]);
+  int row = static_cast<int>(pbox[7]);
   float *dst = kpt_out + static_cast<size_t>(box_idx) * num_keypoints * 3;
   for (int k = 0; k < num_keypoints; ++k) {
-    int ch_base = kpt_offset + k * keypoint_dim;
-    float kx = read_tensor_3d(predict, row_index, ch_base, num_anchors, channel_dim, channel_first);
-    float ky =
-        read_tensor_3d(predict, row_index, ch_base + 1, num_anchors, channel_dim, channel_first);
-    float kv = (keypoint_dim >= 3) ? read_tensor_3d(predict, row_index, ch_base + 2, num_anchors,
-                                                    channel_dim, channel_first)
-                                   : 1.0f;
-    float ox, oy;
-    affine_project(invert_affine_matrix, kx, ky, &ox, &oy);
-    dst[k * 3 + 0] = ox;
-    dst[k * 3 + 1] = oy;
+    int ch = kpt_offset + k * 3;
+    float kx = read_tensor_3d(predict, row, ch + 0, num_anchors, channel_dim, channel_first);
+    float ky = read_tensor_3d(predict, row, ch + 1, num_anchors, channel_dim, channel_first);
+    float kv = read_tensor_3d(predict, row, ch + 2, num_anchors, channel_dim, channel_first);
+    affine_project(d2i, kx, ky, &dst[k * 3 + 0], &dst[k * 3 + 1]);
     dst[k * 3 + 2] = kv;
   }
 }
 
+// Standard Ultralytics YOLOv8/11-OBB: [cx, cy, w, h, cls_0..cls_{nc-1}, angle]
 __global__ void decode_obb_v8_kernel(const float *predict, int num_anchors, int num_classes,
                                      int channel_dim, bool channel_first,
-                                     float confidence_threshold, const float *invert_affine_matrix,
-                                     float *parray, int max_image_boxes) {
-  int position = blockDim.x * blockIdx.x + threadIdx.x;
-  if (position >= num_anchors) return;
+                                     float confidence_threshold, const float *d2i, float *parray,
+                                     int max_image_boxes) {
+  int pos = blockDim.x * blockIdx.x + threadIdx.x;
+  if (pos >= num_anchors) return;
 
-  float confidence = read_tensor_3d(predict, position, 4, num_anchors, channel_dim, channel_first);
+  float conf = read_tensor_3d(predict, pos, 4, num_anchors, channel_dim, channel_first);
   int label = 0;
   for (int i = 1; i < num_classes; ++i) {
-    float c = read_tensor_3d(predict, position, 4 + i, num_anchors, channel_dim, channel_first);
-    if (c > confidence) {
-      confidence = c;
+    float c = read_tensor_3d(predict, pos, 4 + i, num_anchors, channel_dim, channel_first);
+    if (c > conf) {
+      conf = c;
       label = i;
     }
   }
-  if (confidence < confidence_threshold) return;
+  if (conf < confidence_threshold) return;
 
   int index = static_cast<int>(atomicAdd(parray, 1.0f));
   if (index >= max_image_boxes) return;
 
-  float cx = read_tensor_3d(predict, position, 0, num_anchors, channel_dim, channel_first);
-  float cy = read_tensor_3d(predict, position, 1, num_anchors, channel_dim, channel_first);
-  float width = read_tensor_3d(predict, position, 2, num_anchors, channel_dim, channel_first);
-  float height = read_tensor_3d(predict, position, 3, num_anchors, channel_dim, channel_first);
+  float cx = read_tensor_3d(predict, pos, 0, num_anchors, channel_dim, channel_first);
+  float cy = read_tensor_3d(predict, pos, 1, num_anchors, channel_dim, channel_first);
+  float w = read_tensor_3d(predict, pos, 2, num_anchors, channel_dim, channel_first);
+  float h = read_tensor_3d(predict, pos, 3, num_anchors, channel_dim, channel_first);
   float angle =
-      read_tensor_3d(predict, position, 4 + num_classes, num_anchors, channel_dim, channel_first);
-  affine_project(invert_affine_matrix, cx, cy, &cx, &cy);
-  float inv_scale = invert_affine_matrix[0];
+      read_tensor_3d(predict, pos, 4 + num_classes, num_anchors, channel_dim, channel_first);
+  affine_project(d2i, cx, cy, &cx, &cy);
+  float inv_scale = d2i[0];
 
   float *pout = parray + 1 + index * kNumBoxElement;
   pout[0] = cx;
   pout[1] = cy;
-  pout[2] = width * inv_scale;
-  pout[3] = height * inv_scale;
-  pout[4] = confidence;
+  pout[2] = w * inv_scale;
+  pout[3] = h * inv_scale;
+  pout[4] = conf;
   pout[5] = static_cast<float>(label);
   pout[6] = 1.0f;
   pout[7] = angle;
 }
 
+// Standard Ultralytics YOLO26-OBB (End2End): [cx, cy, w, h, conf, cls, angle]
 __global__ void decode_obb_e2e_kernel(const float *predict, int num_anchors, int channel_dim,
-                                      bool channel_first, int angle_ch, int conf_ch, int cls_ch,
-                                      float confidence_threshold, const float *invert_affine_matrix,
-                                      float *parray, int max_image_boxes) {
-  int position = blockDim.x * blockIdx.x + threadIdx.x;
-  if (position >= num_anchors) return;
+                                      float confidence_threshold, const float *d2i, float *parray,
+                                      int max_image_boxes) {
+  int pos = blockDim.x * blockIdx.x + threadIdx.x;
+  if (pos >= num_anchors) return;
 
-  float confidence =
-      read_tensor_3d(predict, position, conf_ch, num_anchors, channel_dim, channel_first);
-  if (confidence < confidence_threshold) return;
+  const float *row = predict + pos * channel_dim;
+  float conf = row[4];
+  if (conf < confidence_threshold) return;
 
-  int label = static_cast<int>(
-      read_tensor_3d(predict, position, cls_ch, num_anchors, channel_dim, channel_first));
   int index = static_cast<int>(atomicAdd(parray, 1.0f));
   if (index >= max_image_boxes) return;
 
-  float cx = read_tensor_3d(predict, position, 0, num_anchors, channel_dim, channel_first);
-  float cy = read_tensor_3d(predict, position, 1, num_anchors, channel_dim, channel_first);
-  float width = read_tensor_3d(predict, position, 2, num_anchors, channel_dim, channel_first);
-  float height = read_tensor_3d(predict, position, 3, num_anchors, channel_dim, channel_first);
-  float angle =
-      read_tensor_3d(predict, position, angle_ch, num_anchors, channel_dim, channel_first);
-  affine_project(invert_affine_matrix, cx, cy, &cx, &cy);
-  float inv_scale = invert_affine_matrix[0];
+  float cx = row[0], cy = row[1], w = row[2], h = row[3], angle = row[6];
+  affine_project(d2i, cx, cy, &cx, &cy);
+  float inv_scale = d2i[0];
 
   float *pout = parray + 1 + index * kNumBoxElement;
   pout[0] = cx;
   pout[1] = cy;
-  pout[2] = width * inv_scale;
-  pout[3] = height * inv_scale;
-  pout[4] = confidence;
-  pout[5] = static_cast<float>(label);
+  pout[2] = w * inv_scale;
+  pout[3] = h * inv_scale;
+  pout[4] = conf;
+  pout[5] = row[5];
   pout[6] = 1.0f;
   pout[7] = angle;
 }
 
+// Standard Ultralytics YOLO26-Depth: bilinear unletterbox from [H_net, W_net] back to [src_h, src_w]
 __global__ void unletterbox_depth_kernel(const float *depth_pred, int depth_w, int depth_h,
-                                         int net_w, int net_h, int src_w, int src_h,
-                                         const float *i2d, float *dst_depth, int out_w, int out_h) {
+                                         int net_w, int net_h, const float *i2d, float *dst_depth,
+                                         int src_w, int src_h) {
   int ox = blockDim.x * blockIdx.x + threadIdx.x;
   int oy = blockDim.y * blockIdx.y + threadIdx.y;
-  if (ox >= out_w || oy >= out_h) return;
+  if (ox >= src_w || oy >= src_h) return;
 
-  float src_x = (ox + 0.5f) * (static_cast<float>(src_w) / out_w) - 0.5f;
-  float src_y = (oy + 0.5f) * (static_cast<float>(src_h) / out_h) - 0.5f;
-  float net_x = i2d[0] * src_x + i2d[1] * src_y + i2d[2];
-  float net_y = i2d[3] * src_x + i2d[4] * src_y + i2d[5];
+  float net_x = i2d[0] * ox + i2d[1] * oy + i2d[2];
+  float net_y = i2d[3] * ox + i2d[4] * oy + i2d[5];
   float dep_x =
       fminf(fmaxf((net_x + 0.5f) * (static_cast<float>(depth_w) / net_w) - 0.5f, 0.0f),
-            static_cast<float>(depth_w - 1));
+            depth_w - 1.0f);
   float dep_y =
       fminf(fmaxf((net_y + 0.5f) * (static_cast<float>(depth_h) / net_h) - 0.5f, 0.0f),
-            static_cast<float>(depth_h - 1));
+            depth_h - 1.0f);
 
   int x0 = static_cast<int>(floorf(dep_x)), y0 = static_cast<int>(floorf(dep_y));
   int x1 = min(x0 + 1, depth_w - 1), y1 = min(y0 + 1, depth_h - 1);
@@ -619,45 +528,27 @@ __global__ void unletterbox_depth_kernel(const float *depth_pred, int depth_w, i
 
   float v00 = depth_pred[y0 * depth_w + x0], v01 = depth_pred[y0 * depth_w + x1];
   float v10 = depth_pred[y1 * depth_w + x0], v11 = depth_pred[y1 * depth_w + x1];
-  dst_depth[oy * out_w + ox] = hy * (hx * v00 + lx * v01) + ly * (hx * v10 + lx * v11);
-}
-
-void launch_fast_nms_aabb(float *bboxes, int max_image_boxes, float threshold,
-                          cudaStream_t stream) {
-  if (max_image_boxes <= 0) return;
-  yoloCheckKernel(fast_nms_aabb_kernel<<<make_grid_dims(max_image_boxes),
-                                         make_block_dims(max_image_boxes), 0, stream>>>(
-      bboxes, max_image_boxes, threshold));
-}
-
-void launch_fast_nms_obb(float *bboxes, int max_image_boxes, float threshold, cudaStream_t stream) {
-  if (max_image_boxes <= 0) return;
-  yoloCheckKernel(fast_nms_obb_kernel<<<make_grid_dims(max_image_boxes),
-                                        make_block_dims(max_image_boxes), 0, stream>>>(
-      bboxes, max_image_boxes, threshold));
+  dst_depth[oy * src_w + ox] = hy * (hx * v00 + lx * v01) + ly * (hx * v10 + lx * v11);
 }
 
 void preprocess_single_image(int ibatch, const Image &image, float *input_buffer_gpu, int net_w,
-                             int net_h, const Norm &norm,
+                             int net_h,
                              const std::shared_ptr<trt::Memory<unsigned char>> &preprocess_buffer,
                              AffineMatrix &affine, cudaStream_t stream) {
   affine.compute(image.width, image.height, net_w, net_h);
-  float *input_device =
-      input_buffer_gpu + static_cast<size_t>(ibatch) * net_w * net_h * 3;
-  dim3 grid((net_w + 31) / 32, (net_h + 31) / 32);
-  dim3 block(32, 32);
+  float *input_device = input_buffer_gpu + static_cast<size_t>(ibatch) * net_w * net_h * 3;
+  dim3 grid((net_w + 31) / 32, (net_h + 31) / 32), block(32, 32);
 
   if (image.gpu_bgrptr != nullptr) {
     uint8_t *gpu_ws = preprocess_buffer->gpu(kAffineHeaderBytes);
     uint8_t *cpu_ws = preprocess_buffer->cpu(kAffineHeaderBytes);
     std::memcpy(cpu_ws + kAffineD2IOffset, affine.d2i, sizeof(affine.d2i));
     std::memcpy(cpu_ws + kAffineI2DOffset, affine.i2d, sizeof(affine.i2d));
-    yoloCheckRuntime(cudaMemcpyAsync(gpu_ws, cpu_ws, kAffineHeaderBytes, cudaMemcpyHostToDevice,
-                                     stream));
+    yoloCheckRuntime(
+        cudaMemcpyAsync(gpu_ws, cpu_ws, kAffineHeaderBytes, cudaMemcpyHostToDevice, stream));
     yoloCheckKernel(warp_affine_bilinear_and_normalize_plane_kernel<<<grid, block, 0, stream>>>(
         static_cast<const uint8_t *>(image.gpu_bgrptr), image.width * 3, image.width, image.height,
-        input_device, net_w, net_h, 114,
-        reinterpret_cast<const float *>(gpu_ws + kAffineD2IOffset), norm));
+        input_device, net_w, net_h, reinterpret_cast<const float *>(gpu_ws + kAffineD2IOffset)));
   } else {
     const size_t size_image = static_cast<size_t>(image.width) * image.height * 3;
     const size_t total_bytes = kAffineHeaderBytes + size_image;
@@ -669,19 +560,19 @@ void preprocess_single_image(int ibatch, const Image &image, float *input_buffer
     yoloCheckRuntime(cudaMemcpyAsync(gpu_ws, cpu_ws, total_bytes, cudaMemcpyHostToDevice, stream));
     yoloCheckKernel(warp_affine_bilinear_and_normalize_plane_kernel<<<grid, block, 0, stream>>>(
         gpu_ws + kAffineHeaderBytes, image.width * 3, image.width, image.height, input_device,
-        net_w, net_h, 114, reinterpret_cast<const float *>(gpu_ws + kAffineD2IOffset), norm));
+        net_w, net_h, reinterpret_cast<const float *>(gpu_ws + kAffineD2IOffset)));
   }
 }
 
 // ============================================================================
-// 3. Shared Task Base Class (I/O, Dynamic Batching, CUDA Event Timing)
+// 3. Shared Task Base Class (I/O, Dynamic Batching, AABB Decode, CUDA Timing)
 // ============================================================================
 
 class YoloTaskBase : public ITaskInfer {
  public:
   std::shared_ptr<trt::Infer> trt_;
   ModelConfig config_;
-  Norm normalize_;
+  DecodeMode mode_ = DecodeMode::V26;
   int input_binding_index_ = -1;
   std::vector<int> output_binding_indices_;
   int network_input_width_ = 0;
@@ -690,11 +581,9 @@ class YoloTaskBase : public ITaskInfer {
 
   std::vector<std::shared_ptr<trt::Memory<unsigned char>>> preprocess_buffers_;
   trt::Memory<float> input_buffer_;
+  trt::Memory<float> output_boxarray_;
 
-  cudaEvent_t ev_start_ = nullptr;
-  cudaEvent_t ev_pre_ = nullptr;
-  cudaEvent_t ev_infer_ = nullptr;
-  cudaEvent_t ev_post_ = nullptr;
+  cudaEvent_t ev_start_ = nullptr, ev_pre_ = nullptr, ev_infer_ = nullptr, ev_post_ = nullptr;
   InferTiming last_timing_;
 
   virtual ~YoloTaskBase() {
@@ -712,17 +601,16 @@ class YoloTaskBase : public ITaskInfer {
 
   virtual FrameResult forward(const Image &image, void *stream = nullptr) override {
     auto out = forwards({image}, stream);
-    if (out.empty()) {
-      FrameResult empty;
-      empty.task = config_.task;
-      return empty;
-    }
-    return out[0];
+    if (!out.empty()) return out[0];
+    FrameResult empty;
+    empty.task = config_.task;
+    return empty;
   }
 
  protected:
   bool init_common(const ModelConfig &config, int expected_outputs) {
     config_ = config;
+    mode_ = resolve_decode_mode(config.version, config.task);
     if (!ev_start_) yoloCheckRuntime(cudaEventCreate(&ev_start_));
     if (!ev_pre_) yoloCheckRuntime(cudaEventCreate(&ev_pre_));
     if (!ev_infer_) yoloCheckRuntime(cudaEventCreate(&ev_infer_));
@@ -737,16 +625,12 @@ class YoloTaskBase : public ITaskInfer {
     output_binding_indices_.clear();
     for (int i = 0; i < trt_->num_bindings(); ++i) {
       if (trt_->is_input(i)) {
-        if (input_binding_index_ != -1) {
-          INFO("Only single-input TensorRT engines are supported.");
-          return false;
-        }
+        if (input_binding_index_ != -1) return false;
         input_binding_index_ = i;
       } else {
         output_binding_indices_.push_back(i);
       }
     }
-
     if (input_binding_index_ == -1 ||
         static_cast<int>(output_binding_indices_.size()) != expected_outputs) {
       INFO("Engine I/O mismatch for task %s: input=%d, outputs=%zu (expected %d)",
@@ -760,13 +644,9 @@ class YoloTaskBase : public ITaskInfer {
       INFO("Unsupported input tensor shape: %s", trt::format_shape(input_dim).c_str());
       return false;
     }
-
     network_input_height_ = input_dim[2];
     network_input_width_ = input_dim[3];
     isdynamic_model_ = trt_->has_dynamic_dim();
-    normalize_ = (config.head == HeadType::X)
-                     ? Norm::None()
-                     : Norm::alpha_beta(1.0f / 255.0f, 0.0f, ChannelType::SwapRB);
     return true;
   }
 
@@ -776,8 +656,6 @@ class YoloTaskBase : public ITaskInfer {
     for (int i = 0; i < num_image; ++i) {
       if ((images[i].bgrptr == nullptr && images[i].gpu_bgrptr == nullptr) ||
           images[i].width <= 0 || images[i].height <= 0) {
-        INFO("Invalid input image at index %d: host=%p, gpu=%p, w=%d, h=%d", i, images[i].bgrptr,
-             images[i].gpu_bgrptr, images[i].width, images[i].height);
         return false;
       }
     }
@@ -810,8 +688,8 @@ class YoloTaskBase : public ITaskInfer {
     affines.resize(images.size());
     for (size_t i = 0; i < images.size(); ++i) {
       preprocess_single_image(static_cast<int>(i), images[i], input_buffer_.gpu(),
-                              network_input_width_, network_input_height_, normalize_,
-                              preprocess_buffers_[i], affines[i], stream);
+                              network_input_width_, network_input_height_, preprocess_buffers_[i],
+                              affines[i], stream);
     }
     yoloCheckRuntime(cudaEventRecord(ev_pre_, stream));
     if (!trt_->forward(bindings, stream)) {
@@ -822,8 +700,42 @@ class YoloTaskBase : public ITaskInfer {
     return true;
   }
 
-  void finalize_timing(const std::chrono::steady_clock::time_point &wall_start,
-                       float cpu_post_ms) {
+  void decode_aabb_batch(const float *predict_gpu, size_t per_img, int num_image,
+                         const TensorLayoutInfo &layout, int num_classes, cudaStream_t stream) {
+    auto grid = make_grid_dims(layout.num_anchors);
+    auto block = make_block_dims(layout.num_anchors);
+    auto nms_grid = make_grid_dims(kMaxImageBoxes);
+    auto nms_block = make_block_dims(kMaxImageBoxes);
+
+    for (int ib = 0; ib < num_image; ++ib) {
+      float *boxarray_dev = output_boxarray_.gpu() + ib * kBoxArrayStride;
+      const float *d2i_dev =
+          reinterpret_cast<const float *>(preprocess_buffers_[ib]->gpu() + kAffineD2IOffset);
+      const float *img_pred = predict_gpu + ib * per_img;
+      yoloCheckRuntime(cudaMemsetAsync(boxarray_dev, 0, sizeof(float), stream));
+
+      if (layout.num_anchors <= 0) continue;
+      if (mode_ == DecodeMode::V26) {
+        yoloCheckKernel(decode_aabb_e2e_kernel<<<grid, block, 0, stream>>>(
+            img_pred, layout.num_anchors, layout.channel_dim, config_.confidence_threshold, d2i_dev,
+            boxarray_dev, kMaxImageBoxes));
+      } else if (mode_ == DecodeMode::V8) {
+        yoloCheckKernel(decode_aabb_v8_kernel<<<grid, block, 0, stream>>>(
+            img_pred, layout.num_anchors, num_classes, layout.channel_dim, layout.channel_first,
+            config_.confidence_threshold, d2i_dev, boxarray_dev, kMaxImageBoxes));
+        yoloCheckKernel(fast_nms_aabb_kernel<<<nms_grid, nms_block, 0, stream>>>(
+            boxarray_dev, kMaxImageBoxes, config_.nms_threshold));
+      } else {
+        yoloCheckKernel(decode_aabb_v5_kernel<<<grid, block, 0, stream>>>(
+            img_pred, layout.num_anchors, num_classes, layout.channel_dim,
+            config_.confidence_threshold, d2i_dev, boxarray_dev, kMaxImageBoxes));
+        yoloCheckKernel(fast_nms_aabb_kernel<<<nms_grid, nms_block, 0, stream>>>(
+            boxarray_dev, kMaxImageBoxes, config_.nms_threshold));
+      }
+    }
+  }
+
+  void finalize_timing(const std::chrono::steady_clock::time_point &wall_start, float cpu_post_ms) {
     float pre_ms = 0.0f, inf_ms = 0.0f, gpu_post_ms = 0.0f;
     yoloCheckRuntime(cudaEventElapsedTime(&pre_ms, ev_start_, ev_pre_));
     yoloCheckRuntime(cudaEventElapsedTime(&inf_ms, ev_pre_, ev_infer_));
@@ -838,7 +750,7 @@ class YoloTaskBase : public ITaskInfer {
 };
 
 // ============================================================================
-// 4. Five Task Implementations (Detect / Segment / Pose / OBB / Depth)
+// 4. Five Standard Ultralytics YOLO Tasks (Detect / Segment / Pose / OBB / Depth)
 // ============================================================================
 
 class DetectTask : public YoloTaskBase {
@@ -846,27 +758,15 @@ class DetectTask : public YoloTaskBase {
   int output_binding_index_ = -1;
   TensorLayoutInfo layout_;
   int num_classes_ = 0;
-  trt::Memory<float> bbox_predict_;
-  trt::Memory<float> output_boxarray_;
+  trt::Memory<float> predict_;
 
   bool update_dims(const std::vector<int> &dims, bool require_positive) {
-    if (dims.size() != 3) {
-      INFO("DetectTask: unsupported output rank %zu (expected 3)", dims.size());
-      return false;
-    }
+    if (dims.size() != 3) return false;
     if (dims[1] <= 0 || dims[2] <= 0) return !require_positive;
-    if (!resolve_3d_layout(dims, config_.layout, config_.head, layout_)) return false;
-
-    if (config_.head == HeadType::V5 || config_.head == HeadType::X) {
-      num_classes_ = (config_.num_classes > 0) ? config_.num_classes : (layout_.channel_dim - 5);
-      return num_classes_ > 0 && 5 + num_classes_ <= layout_.channel_dim;
-    }
-    if (config_.head == HeadType::V8) {
-      num_classes_ = (config_.num_classes > 0) ? config_.num_classes : (layout_.channel_dim - 4);
-      return num_classes_ > 0 && 4 + num_classes_ <= layout_.channel_dim;
-    }
-    if (config_.head == HeadType::V26) return layout_.channel_dim >= 6;
-    return false;
+    if (!resolve_3d_layout(dims, mode_, layout_)) return false;
+    if (mode_ == DecodeMode::V26) return layout_.channel_dim >= 6;
+    num_classes_ = layout_.channel_dim - (mode_ == DecodeMode::V5 ? 5 : 4);
+    return num_classes_ > 0;
   }
 
   bool load(const ModelConfig &config) {
@@ -884,48 +784,19 @@ class DetectTask : public YoloTaskBase {
 
     int num_image = static_cast<int>(images.size());
     const size_t per_img = static_cast<size_t>(layout_.num_anchors) * layout_.channel_dim;
-    bbox_predict_.gpu(static_cast<size_t>(infer_batch_size) * per_img);
+    predict_.gpu(static_cast<size_t>(infer_batch_size) * per_img);
     output_boxarray_.gpu(static_cast<size_t>(infer_batch_size) * kBoxArrayStride);
     output_boxarray_.cpu(static_cast<size_t>(infer_batch_size) * kBoxArrayStride);
 
     std::vector<void *> bindings(trt_->num_bindings(), nullptr);
     bindings[input_binding_index_] = input_buffer_.gpu();
-    bindings[output_binding_index_] = bbox_predict_.gpu();
+    bindings[output_binding_index_] = predict_.gpu();
 
     cudaStream_t stream_ = static_cast<cudaStream_t>(stream);
     std::vector<AffineMatrix> affines;
     if (!run_preprocess_and_infer(images, bindings, affines, stream_)) return {};
 
-    auto grid = make_grid_dims(layout_.num_anchors);
-    auto block = make_block_dims(layout_.num_anchors);
-    for (int ib = 0; ib < num_image; ++ib) {
-      float *boxarray_dev = output_boxarray_.gpu() + ib * kBoxArrayStride;
-      const float *d2i_dev =
-          reinterpret_cast<const float *>(preprocess_buffers_[ib]->gpu() + kAffineD2IOffset);
-      const float *img_pred = bbox_predict_.gpu() + ib * per_img;
-      yoloCheckRuntime(cudaMemsetAsync(boxarray_dev, 0, sizeof(float), stream_));
-
-      if (layout_.num_anchors > 0) {
-        if (config_.head == HeadType::V26) {
-          yoloCheckKernel(decode_aabb_e2e_kernel<<<grid, block, 0, stream_>>>(
-              img_pred, layout_.num_anchors, layout_.channel_dim, layout_.channel_first,
-              config_.confidence_threshold, d2i_dev, boxarray_dev, kMaxImageBoxes));
-        } else if (config_.head == HeadType::V8) {
-          yoloCheckKernel(decode_aabb_v8_kernel<<<grid, block, 0, stream_>>>(
-              img_pred, layout_.num_anchors, num_classes_, layout_.channel_dim,
-              layout_.channel_first, config_.confidence_threshold, d2i_dev, boxarray_dev,
-              kMaxImageBoxes));
-          launch_fast_nms_aabb(boxarray_dev, kMaxImageBoxes, config_.nms_threshold, stream_);
-        } else {
-          yoloCheckKernel(decode_aabb_v5_kernel<<<grid, block, 0, stream_>>>(
-              img_pred, layout_.num_anchors, num_classes_, layout_.channel_dim,
-              layout_.channel_first, config_.confidence_threshold, d2i_dev, boxarray_dev,
-              kMaxImageBoxes));
-          launch_fast_nms_aabb(boxarray_dev, kMaxImageBoxes, config_.nms_threshold, stream_);
-        }
-      }
-    }
-
+    decode_aabb_batch(predict_.gpu(), per_img, num_image, layout_, num_classes_, stream_);
     yoloCheckRuntime(cudaMemcpyAsync(output_boxarray_.cpu(), output_boxarray_.gpu(),
                                      num_image * kBoxArrayStride * sizeof(float),
                                      cudaMemcpyDeviceToHost, stream_));
@@ -962,12 +833,10 @@ class DetectTask : public YoloTaskBase {
 
 class SegmentTask : public YoloTaskBase {
  public:
-  int det_binding_index_ = -1;
-  int proto_binding_index_ = -1;
+  int det_binding_index_ = -1, proto_binding_index_ = -1;
   TensorLayoutInfo det_layout_;
-  int proto_c_ = 0, proto_h_ = 0, proto_w_ = 0;
-  int num_classes_ = 0, coeff_offset_ = 0;
-  trt::Memory<float> det_predict_, proto_predict_, output_boxarray_;
+  int proto_c_ = 0, proto_h_ = 0, proto_w_ = 0, num_classes_ = 0, coeff_offset_ = 0;
+  trt::Memory<float> det_predict_, proto_predict_;
   trt::Memory<uint8_t> mask_buffer_;
 
   bool update_dims(const std::vector<int> &det_dims, const std::vector<int> &proto_dims,
@@ -978,25 +847,20 @@ class SegmentTask : public YoloTaskBase {
     proto_h_ = proto_dims[2];
     proto_w_ = proto_dims[3];
     if (det_dims[1] <= 0 || det_dims[2] <= 0) return !require_positive;
-    if (!resolve_3d_layout(det_dims, config_.layout, config_.head, det_layout_)) return false;
+    if (!resolve_3d_layout(det_dims, mode_, det_layout_)) return false;
 
-    if (config_.head == HeadType::V26) {
+    if (mode_ == DecodeMode::V26) {
       coeff_offset_ = 6;
       return det_layout_.channel_dim >= 6 + proto_c_;
     }
-    if (config_.head == HeadType::V8) {
-      num_classes_ = (config_.num_classes > 0) ? config_.num_classes
-                                               : (det_layout_.channel_dim - 4 - proto_c_);
-      coeff_offset_ = 4 + num_classes_;
-      return num_classes_ > 0 && coeff_offset_ + proto_c_ <= det_layout_.channel_dim;
-    }
-    return false;
+    num_classes_ = det_layout_.channel_dim - 4 - proto_c_;
+    coeff_offset_ = 4 + num_classes_;
+    return num_classes_ > 0;
   }
 
   bool load(const ModelConfig &config) {
     if (!init_common(config, 2)) return false;
-    det_binding_index_ = -1;
-    proto_binding_index_ = -1;
+    det_binding_index_ = proto_binding_index_ = -1;
     for (int idx : output_binding_indices_) {
       auto d = trt_->static_dims(idx);
       if (d.size() == 3 && det_binding_index_ == -1) det_binding_index_ = idx;
@@ -1034,39 +898,16 @@ class SegmentTask : public YoloTaskBase {
     std::vector<AffineMatrix> affines;
     if (!run_preprocess_and_infer(images, bindings, affines, stream_)) return {};
 
-    auto grid = make_grid_dims(det_layout_.num_anchors);
-    auto block = make_block_dims(det_layout_.num_anchors);
-    for (int ib = 0; ib < num_image; ++ib) {
-      float *boxarray_dev = output_boxarray_.gpu() + ib * kBoxArrayStride;
-      const float *d2i_dev =
-          reinterpret_cast<const float *>(preprocess_buffers_[ib]->gpu() + kAffineD2IOffset);
-      const float *img_det = det_predict_.gpu() + ib * per_det;
-      yoloCheckRuntime(cudaMemsetAsync(boxarray_dev, 0, sizeof(float), stream_));
-
-      if (det_layout_.num_anchors > 0) {
-        if (config_.head == HeadType::V26) {
-          yoloCheckKernel(decode_aabb_e2e_kernel<<<grid, block, 0, stream_>>>(
-              img_det, det_layout_.num_anchors, det_layout_.channel_dim, det_layout_.channel_first,
-              config_.confidence_threshold, d2i_dev, boxarray_dev, kMaxImageBoxes));
-        } else {
-          yoloCheckKernel(decode_aabb_v8_kernel<<<grid, block, 0, stream_>>>(
-              img_det, det_layout_.num_anchors, num_classes_, det_layout_.channel_dim,
-              det_layout_.channel_first, config_.confidence_threshold, d2i_dev, boxarray_dev,
-              kMaxImageBoxes));
-          launch_fast_nms_aabb(boxarray_dev, kMaxImageBoxes, config_.nms_threshold, stream_);
-        }
-      }
-    }
-
+    decode_aabb_batch(det_predict_.gpu(), per_det, num_image, det_layout_, num_classes_, stream_);
     yoloCheckRuntime(cudaMemcpyAsync(output_boxarray_.cpu(), output_boxarray_.gpu(),
                                      num_image * kBoxArrayStride * sizeof(float),
                                      cudaMemcpyDeviceToHost, stream_));
     yoloCheckRuntime(cudaStreamSynchronize(stream_));
 
     struct MaskJob {
-      int ib = 0, row_index = 0, roi_l = 0, roi_t = 0, roi_r = 0, roi_b = 0, mw = 0, mh = 0;
-      size_t obj_idx = 0, byte_offset = 0;
-      float px1 = 0.0f, py1 = 0.0f, px2 = 0.0f, py2 = 0.0f;
+      int ib, row_index, roi_l, roi_t, roi_r, roi_b, mw, mh;
+      size_t obj_idx, byte_offset;
+      float px1, py1, px2, py2;
     };
 
     const float sx_proto = static_cast<float>(proto_w_) / network_input_width_;
@@ -1102,9 +943,12 @@ class SegmentTask : public YoloTaskBase {
 
         if (rx2 > rx1 && ry2 > ry1) {
           float nx1, ny1, nx2, ny2;
-          affine_project(affines[ib].i2d, static_cast<float>(rx1), static_cast<float>(ry1), &nx1, &ny1);
-          affine_project(affines[ib].i2d, static_cast<float>(rx2), static_cast<float>(ry2), &nx2, &ny2);
-          float px1 = nx1 * sx_proto, py1 = ny1 * sy_proto, px2 = nx2 * sx_proto, py2 = ny2 * sy_proto;
+          affine_project(affines[ib].i2d, static_cast<float>(rx1), static_cast<float>(ry1), &nx1,
+                         &ny1);
+          affine_project(affines[ib].i2d, static_cast<float>(rx2), static_cast<float>(ry2), &nx2,
+                         &ny2);
+          float px1 = nx1 * sx_proto, py1 = ny1 * sy_proto, px2 = nx2 * sx_proto,
+                py2 = ny2 * sy_proto;
           int mw = host_max(1, host_min(proto_w_, static_cast<int>(std::lround(px2 - px1))));
           int mh = host_max(1, host_min(proto_h_, static_cast<int>(std::lround(py2 - py1))));
           mask_jobs.push_back({ib, row_index, rx1, ry1, rx2, ry2, mw, mh, obj_idx,
@@ -1160,29 +1004,16 @@ class PoseTask : public YoloTaskBase {
  public:
   int output_binding_index_ = -1;
   TensorLayoutInfo layout_;
-  int num_classes_ = 1, kpt_offset_ = 0, num_keypoints_ = 0, keypoint_dim_ = 3;
-  trt::Memory<float> predict_, output_boxarray_, output_keypoints_;
+  int kpt_offset_ = 0, num_keypoints_ = 0;
+  trt::Memory<float> predict_, output_keypoints_;
 
   bool update_dims(const std::vector<int> &dims, bool require_positive) {
     if (dims.size() != 3) return false;
     if (dims[1] <= 0 || dims[2] <= 0) return !require_positive;
-    if (!resolve_3d_layout(dims, config_.layout, config_.head, layout_)) return false;
-
-    keypoint_dim_ = (config_.keypoint_dim == 2 || config_.keypoint_dim == 3)
-                        ? config_.keypoint_dim
-                        : 3;
-    if (config_.head == HeadType::V26) {
-      kpt_offset_ = 6;
-    } else if (config_.head == HeadType::V8) {
-      num_classes_ = (config_.num_classes > 0) ? config_.num_classes : 1;
-      kpt_offset_ = 4 + num_classes_;
-    } else {
-      return false;
-    }
-    num_keypoints_ = (config_.num_keypoints > 0)
-                         ? config_.num_keypoints
-                         : ((layout_.channel_dim - kpt_offset_) / keypoint_dim_);
-    return num_keypoints_ > 0 && kpt_offset_ + num_keypoints_ * keypoint_dim_ <= layout_.channel_dim;
+    if (!resolve_3d_layout(dims, mode_, layout_)) return false;
+    kpt_offset_ = (mode_ == DecodeMode::V26) ? 6 : 5;  // Standard YOLO-Pose: 1 class (person)
+    num_keypoints_ = (layout_.channel_dim - kpt_offset_) / 3;
+    return num_keypoints_ > 0 && kpt_offset_ + num_keypoints_ * 3 == layout_.channel_dim;
   }
 
   bool load(const ModelConfig &config) {
@@ -1215,35 +1046,18 @@ class PoseTask : public YoloTaskBase {
     std::vector<AffineMatrix> affines;
     if (!run_preprocess_and_infer(images, bindings, affines, stream_)) return {};
 
-    auto det_grid = make_grid_dims(layout_.num_anchors);
-    auto det_block = make_block_dims(layout_.num_anchors);
+    decode_aabb_batch(predict_.gpu(), per_img, num_image, layout_, 1, stream_);
     auto kpt_grid = make_grid_dims(kMaxImageBoxes);
     auto kpt_block = make_block_dims(kMaxImageBoxes);
-
     for (int ib = 0; ib < num_image; ++ib) {
-      float *boxarray_dev = output_boxarray_.gpu() + ib * kBoxArrayStride;
-      float *kpt_dev = output_keypoints_.gpu() + ib * per_kpt;
+      if (layout_.num_anchors <= 0) continue;
       const float *d2i_dev =
           reinterpret_cast<const float *>(preprocess_buffers_[ib]->gpu() + kAffineD2IOffset);
-      const float *img_pred = predict_.gpu() + ib * per_img;
-      yoloCheckRuntime(cudaMemsetAsync(boxarray_dev, 0, sizeof(float), stream_));
-
-      if (layout_.num_anchors > 0) {
-        if (config_.head == HeadType::V26) {
-          yoloCheckKernel(decode_aabb_e2e_kernel<<<det_grid, det_block, 0, stream_>>>(
-              img_pred, layout_.num_anchors, layout_.channel_dim, layout_.channel_first,
-              config_.confidence_threshold, d2i_dev, boxarray_dev, kMaxImageBoxes));
-        } else {
-          yoloCheckKernel(decode_aabb_v8_kernel<<<det_grid, det_block, 0, stream_>>>(
-              img_pred, layout_.num_anchors, num_classes_, layout_.channel_dim,
-              layout_.channel_first, config_.confidence_threshold, d2i_dev, boxarray_dev,
-              kMaxImageBoxes));
-          launch_fast_nms_aabb(boxarray_dev, kMaxImageBoxes, config_.nms_threshold, stream_);
-        }
-        yoloCheckKernel(decode_pose_keypoints_kernel<<<kpt_grid, kpt_block, 0, stream_>>>(
-            img_pred, layout_.num_anchors, layout_.channel_dim, layout_.channel_first, kpt_offset_,
-            num_keypoints_, keypoint_dim_, d2i_dev, boxarray_dev, kMaxImageBoxes, kpt_dev));
-      }
+      yoloCheckKernel(decode_pose_keypoints_kernel<<<kpt_grid, kpt_block, 0, stream_>>>(
+          predict_.gpu() + ib * per_img, layout_.num_anchors, layout_.channel_dim,
+          layout_.channel_first, kpt_offset_, num_keypoints_, d2i_dev,
+          output_boxarray_.gpu() + ib * kBoxArrayStride, kMaxImageBoxes,
+          output_keypoints_.gpu() + ib * per_kpt));
     }
 
     yoloCheckRuntime(cudaMemcpyAsync(output_boxarray_.cpu(), output_boxarray_.gpu(),
@@ -1293,36 +1107,16 @@ class ObbTask : public YoloTaskBase {
  public:
   int output_binding_index_ = -1;
   TensorLayoutInfo layout_;
-  int num_classes_ = 0, conf_ch_ = 4, cls_ch_ = 5, angle_ch_ = 6;
-  trt::Memory<float> predict_, output_boxarray_;
+  int num_classes_ = 0;
+  trt::Memory<float> predict_;
 
   bool update_dims(const std::vector<int> &dims, bool require_positive) {
     if (dims.size() != 3) return false;
     if (dims[1] <= 0 || dims[2] <= 0) return !require_positive;
-    if (!resolve_3d_layout(dims, config_.layout, config_.head, layout_)) return false;
-
-    if (config_.head == HeadType::V26) {
-      if (layout_.channel_dim < 7) return false;
-      if (config_.obb_e2e_layout == ObbE2ELayout::XYWH_ANGLE_CONF_CLS) {
-        angle_ch_ = 4;
-        conf_ch_ = 5;
-        cls_ch_ = 6;
-      } else if (config_.obb_e2e_layout == ObbE2ELayout::XYWH_ANGLE_CLS_CONF) {
-        angle_ch_ = 4;
-        cls_ch_ = 5;
-        conf_ch_ = 6;
-      } else {
-        conf_ch_ = 4;
-        cls_ch_ = 5;
-        angle_ch_ = 6;
-      }
-      return true;
-    }
-    if (config_.head == HeadType::V8) {
-      num_classes_ = (config_.num_classes > 0) ? config_.num_classes : (layout_.channel_dim - 5);
-      return num_classes_ > 0 && 5 + num_classes_ <= layout_.channel_dim;
-    }
-    return false;
+    if (!resolve_3d_layout(dims, mode_, layout_)) return false;
+    if (mode_ == DecodeMode::V26) return layout_.channel_dim >= 7;
+    num_classes_ = layout_.channel_dim - 5;
+    return num_classes_ > 0;
   }
 
   bool load(const ModelConfig &config) {
@@ -1354,6 +1148,8 @@ class ObbTask : public YoloTaskBase {
 
     auto grid = make_grid_dims(layout_.num_anchors);
     auto block = make_block_dims(layout_.num_anchors);
+    auto nms_grid = make_grid_dims(kMaxImageBoxes);
+    auto nms_block = make_block_dims(kMaxImageBoxes);
     for (int ib = 0; ib < num_image; ++ib) {
       float *boxarray_dev = output_boxarray_.gpu() + ib * kBoxArrayStride;
       const float *d2i_dev =
@@ -1361,19 +1157,17 @@ class ObbTask : public YoloTaskBase {
       const float *img_pred = predict_.gpu() + ib * per_img;
       yoloCheckRuntime(cudaMemsetAsync(boxarray_dev, 0, sizeof(float), stream_));
 
-      if (layout_.num_anchors > 0) {
-        if (config_.head == HeadType::V26) {
-          yoloCheckKernel(decode_obb_e2e_kernel<<<grid, block, 0, stream_>>>(
-              img_pred, layout_.num_anchors, layout_.channel_dim, layout_.channel_first, angle_ch_,
-              conf_ch_, cls_ch_, config_.confidence_threshold, d2i_dev, boxarray_dev,
-              kMaxImageBoxes));
-        } else {
-          yoloCheckKernel(decode_obb_v8_kernel<<<grid, block, 0, stream_>>>(
-              img_pred, layout_.num_anchors, num_classes_, layout_.channel_dim,
-              layout_.channel_first, config_.confidence_threshold, d2i_dev, boxarray_dev,
-              kMaxImageBoxes));
-          launch_fast_nms_obb(boxarray_dev, kMaxImageBoxes, config_.nms_threshold, stream_);
-        }
+      if (layout_.num_anchors <= 0) continue;
+      if (mode_ == DecodeMode::V26) {
+        yoloCheckKernel(decode_obb_e2e_kernel<<<grid, block, 0, stream_>>>(
+            img_pred, layout_.num_anchors, layout_.channel_dim, config_.confidence_threshold,
+            d2i_dev, boxarray_dev, kMaxImageBoxes));
+      } else {
+        yoloCheckKernel(decode_obb_v8_kernel<<<grid, block, 0, stream_>>>(
+            img_pred, layout_.num_anchors, num_classes_, layout_.channel_dim, layout_.channel_first,
+            config_.confidence_threshold, d2i_dev, boxarray_dev, kMaxImageBoxes));
+        yoloCheckKernel(fast_nms_obb_kernel<<<nms_grid, nms_block, 0, stream_>>>(
+            boxarray_dev, kMaxImageBoxes, config_.nms_threshold));
       }
     }
 
@@ -1426,20 +1220,11 @@ class DepthTask : public YoloTaskBase {
   trt::Memory<float> depth_predict_, output_depth_;
 
   bool update_dims(const std::vector<int> &dims, bool require_positive) {
-    if (dims.size() == 4) {
-      if (dims[1] != 1 && dims[1] != -1) return false;
-      if (dims[2] <= 0 || dims[3] <= 0) return !require_positive;
-      depth_h_ = dims[2];
-      depth_w_ = dims[3];
-      return true;
-    }
-    if (dims.size() == 3) {
-      if (dims[1] <= 0 || dims[2] <= 0) return !require_positive;
-      depth_h_ = dims[1];
-      depth_w_ = dims[2];
-      return true;
-    }
-    return false;
+    if (dims.size() != 4 || (dims[1] != 1 && dims[1] != -1)) return false;
+    if (dims[2] <= 0 || dims[3] <= 0) return !require_positive;
+    depth_h_ = dims[2];
+    depth_w_ = dims[3];
+    return true;
   }
 
   bool load(const ModelConfig &config) {
@@ -1459,15 +1244,11 @@ class DepthTask : public YoloTaskBase {
     const size_t per_pred = static_cast<size_t>(depth_h_) * depth_w_;
     depth_predict_.gpu(static_cast<size_t>(infer_batch_size) * per_pred);
 
-    std::vector<int> out_ws(num_image), out_hs(num_image);
     std::vector<size_t> out_offsets(num_image);
     size_t total_floats = 0;
     for (int ib = 0; ib < num_image; ++ib) {
-      out_ws[ib] = (config_.depth_output_width > 0) ? config_.depth_output_width : images[ib].width;
-      out_hs[ib] =
-          (config_.depth_output_height > 0) ? config_.depth_output_height : images[ib].height;
       out_offsets[ib] = total_floats;
-      total_floats += static_cast<size_t>(out_ws[ib]) * out_hs[ib];
+      total_floats += static_cast<size_t>(images[ib].width) * images[ib].height;
     }
     output_depth_.gpu(total_floats);
     output_depth_.cpu(total_floats);
@@ -1483,11 +1264,11 @@ class DepthTask : public YoloTaskBase {
     for (int ib = 0; ib < num_image; ++ib) {
       const float *i2d_dev =
           reinterpret_cast<const float *>(preprocess_buffers_[ib]->gpu() + kAffineI2DOffset);
-      dim3 grid((out_ws[ib] + 31) / 32, (out_hs[ib] + 31) / 32), block(32, 32);
+      dim3 grid((images[ib].width + 31) / 32, (images[ib].height + 31) / 32), block(32, 32);
       yoloCheckKernel(unletterbox_depth_kernel<<<grid, block, 0, stream_>>>(
           depth_predict_.gpu() + ib * per_pred, depth_w_, depth_h_, network_input_width_,
-          network_input_height_, images[ib].width, images[ib].height, i2d_dev,
-          output_depth_.gpu() + out_offsets[ib], out_ws[ib], out_hs[ib]));
+          network_input_height_, i2d_dev, output_depth_.gpu() + out_offsets[ib], images[ib].width,
+          images[ib].height));
     }
 
     yoloCheckRuntime(cudaMemcpyAsync(output_depth_.cpu(), output_depth_.gpu(),
@@ -1501,11 +1282,10 @@ class DepthTask : public YoloTaskBase {
     for (int ib = 0; ib < num_image; ++ib) {
       results[ib].task = TaskType::Depth;
       auto depth = std::make_shared<DepthResult>();
-      depth->width = out_ws[ib];
-      depth->height = out_hs[ib];
-      depth->is_metric = config_.depth_is_metric;
+      depth->width = images[ib].width;
+      depth->height = images[ib].height;
       const float *src = output_depth_.cpu() + out_offsets[ib];
-      depth->data.assign(src, src + static_cast<size_t>(out_ws[ib]) * out_hs[ib]);
+      depth->data.assign(src, src + static_cast<size_t>(depth->width) * depth->height);
       results[ib].depth = std::move(depth);
     }
     float cpu_ms =
@@ -1525,20 +1305,10 @@ class DepthTask : public YoloTaskBase {
 bool is_model_task_supported(ModelVersion version, TaskType task) {
   switch (task) {
     case TaskType::Detect:
-      switch (version) {
-        case ModelVersion::V3:
-        case ModelVersion::V5:
-        case ModelVersion::V8:
-        case ModelVersion::V10:
-        case ModelVersion::V11:
-        case ModelVersion::V12:
-        case ModelVersion::V13:
-        case ModelVersion::V26:
-        case ModelVersion::X:
-          return true;
-        default:
-          return false;
-      }
+      return version == ModelVersion::V3 || version == ModelVersion::V5 ||
+             version == ModelVersion::V8 || version == ModelVersion::V10 ||
+             version == ModelVersion::V11 || version == ModelVersion::V12 ||
+             version == ModelVersion::V13 || version == ModelVersion::V26;
     case TaskType::Segment:
     case TaskType::Pose:
     case TaskType::OBB:
@@ -1553,85 +1323,45 @@ bool is_model_task_supported(ModelVersion version, TaskType task) {
 
 std::string supported_models_for_task(TaskType task) {
   switch (task) {
-    case TaskType::Detect:
-      return "YOLOv3, YOLOv5, YOLOv8, YOLOv10, YOLO11, YOLOv12, YOLOv13, YOLO26";
-    case TaskType::Segment:
-      return "YOLOv8-Seg, YOLO11-Seg, YOLO26-Seg";
-    case TaskType::Pose:
-      return "YOLOv8-Pose, YOLO11-Pose, YOLO26-Pose";
-    case TaskType::OBB:
-      return "YOLOv8-OBB, YOLO11-OBB, YOLO26-OBB";
-    case TaskType::Depth:
-      return "YOLO26-Depth";
-    default:
-      return "";
-  }
-}
-
-bool resolve_head_for_model(ModelVersion version, TaskType task, HeadType &out_head) {
-  if (!is_model_task_supported(version, task)) return false;
-  if (task == TaskType::Depth) {
-    out_head = HeadType::Dense;
-    return true;
-  }
-  switch (version) {
-    case ModelVersion::V3:
-    case ModelVersion::V5:
-      out_head = HeadType::V5;
-      return true;
-    case ModelVersion::X:
-      out_head = HeadType::X;
-      return true;
-    case ModelVersion::V8:
-    case ModelVersion::V11:
-    case ModelVersion::V12:
-    case ModelVersion::V13:
-      out_head = HeadType::V8;
-      return true;
-    case ModelVersion::V10:
-    case ModelVersion::V26:
-      out_head = HeadType::V26;
-      return true;
-    default:
-      return false;
+    case TaskType::Detect:  return "YOLOv3, YOLOv5, YOLOv8, YOLOv10, YOLO11, YOLOv12, YOLOv13, YOLO26";
+    case TaskType::Segment: return "YOLOv8-Seg, YOLO11-Seg, YOLO26-Seg";
+    case TaskType::Pose:    return "YOLOv8-Pose, YOLO11-Pose, YOLO26-Pose";
+    case TaskType::OBB:     return "YOLOv8-OBB, YOLO11-OBB, YOLO26-OBB";
+    case TaskType::Depth:   return "YOLO26-Depth";
+    default:                return "";
   }
 }
 
 std::shared_ptr<ITaskInfer> load(const ModelConfig &config) {
-  ModelConfig effective = config;
-  if (effective.version != ModelVersion::Unknown) {
-    if (!is_model_task_supported(effective.version, effective.task)) {
-      INFO("Model %s does not support task %s. Supported YOLO models for %s: %s",
-           version_name(effective.version), task_name(effective.task), task_name(effective.task),
-           supported_models_for_task(effective.task).c_str());
-      return nullptr;
-    }
-    resolve_head_for_model(effective.version, effective.task, effective.head);
+  if (!is_model_task_supported(config.version, config.task)) {
+    INFO("Model %s does not support task %s. Supported YOLO models for %s: %s",
+         version_name(config.version), task_name(config.task), task_name(config.task),
+         supported_models_for_task(config.task).c_str());
+    return nullptr;
   }
 
-  switch (effective.task) {
+  switch (config.task) {
     case TaskType::Detect: {
       auto t = std::make_shared<DetectTask>();
-      return t->load(effective) ? t : nullptr;
+      return t->load(config) ? t : nullptr;
     }
     case TaskType::Segment: {
       auto t = std::make_shared<SegmentTask>();
-      return t->load(effective) ? t : nullptr;
+      return t->load(config) ? t : nullptr;
     }
     case TaskType::Pose: {
       auto t = std::make_shared<PoseTask>();
-      return t->load(effective) ? t : nullptr;
+      return t->load(config) ? t : nullptr;
     }
     case TaskType::OBB: {
       auto t = std::make_shared<ObbTask>();
-      return t->load(effective) ? t : nullptr;
+      return t->load(config) ? t : nullptr;
     }
     case TaskType::Depth: {
       auto t = std::make_shared<DepthTask>();
-      return t->load(effective) ? t : nullptr;
+      return t->load(config) ? t : nullptr;
     }
     default:
-      INFO("Unsupported YOLO task type: %d", static_cast<int>(effective.task));
       return nullptr;
   }
 }
@@ -1646,7 +1376,6 @@ const char *version_name(ModelVersion version) {
     case ModelVersion::V12: return "YOLOv12";
     case ModelVersion::V13: return "YOLOv13";
     case ModelVersion::V26: return "YOLO26";
-    case ModelVersion::X:   return "YoloX";
     default:                return "Unknown";
   }
 }
@@ -1662,17 +1391,6 @@ const char *task_name(TaskType task) {
   }
 }
 
-const char *head_name(HeadType head) {
-  switch (head) {
-    case HeadType::V5:    return "V5";
-    case HeadType::X:     return "YoloX";
-    case HeadType::V8:    return "V8";
-    case HeadType::V26:   return "V26";
-    case HeadType::Dense: return "Dense";
-    default:              return "Unknown";
-  }
-}
-
 bool parse_model_version(const std::string &str, ModelVersion &out) {
   std::string s = to_lower_str(str);
   if (s == "v3" || s == "yolov3") { out = ModelVersion::V3; return true; }
@@ -1683,19 +1401,16 @@ bool parse_model_version(const std::string &str, ModelVersion &out) {
   if (s == "v12" || s == "yolo12" || s == "yolov12") { out = ModelVersion::V12; return true; }
   if (s == "v13" || s == "yolo13" || s == "yolov13") { out = ModelVersion::V13; return true; }
   if (s == "v26" || s == "yolo26" || s == "yolov26") { out = ModelVersion::V26; return true; }
-  if (s == "x" || s == "yolox") { out = ModelVersion::X; return true; }
   return false;
 }
 
 bool parse_task_type(const std::string &str, TaskType &out) {
   std::string s = to_lower_str(str);
   if (s == "detect" || s == "det" || s == "detection") { out = TaskType::Detect; return true; }
-  if (s == "segment" || s == "seg" || s == "segmentation" || s == "instance_segment") {
-    out = TaskType::Segment; return true;
-  }
+  if (s == "segment" || s == "seg" || s == "segmentation") { out = TaskType::Segment; return true; }
   if (s == "pose" || s == "keypoint" || s == "keypoints") { out = TaskType::Pose; return true; }
-  if (s == "obb" || s == "oriented" || s == "rotated") { out = TaskType::OBB; return true; }
-  if (s == "depth" || s == "depth_map") { out = TaskType::Depth; return true; }
+  if (s == "obb") { out = TaskType::OBB; return true; }
+  if (s == "depth") { out = TaskType::Depth; return true; }
   return false;
 }
 
@@ -1720,45 +1435,6 @@ bool parse_model_spec(const std::string &str, ModelVersion &out_version, TaskTyp
     out_task_specified = false;
     return true;
   }
-  return false;
-}
-
-bool parse_head_type(const std::string &str, HeadType &out) {
-  std::string s = to_lower_str(str);
-  if (s == "v3" || s == "v5" || s == "yolov3" || s == "yolov5") { out = HeadType::V5; return true; }
-  if (s == "x" || s == "yolox") { out = HeadType::X; return true; }
-  if (s == "v8" || s == "v11" || s == "v12" || s == "v13" || s == "yolov8" || s == "yolo11" ||
-      s == "yolov11" || s == "yolo12" || s == "yolov12" || s == "yolo13" || s == "yolov13" ||
-      s == "anchor_free") {
-    out = HeadType::V8; return true;
-  }
-  if (s == "v10" || s == "v26" || s == "yolov10" || s == "yolo26" || s == "yolov26" ||
-      s == "e2e" || s == "end2end") {
-    out = HeadType::V26; return true;
-  }
-  if (s == "dense" || s == "depth") { out = HeadType::Dense; return true; }
-  return false;
-}
-
-bool parse_output_layout(const std::string &str, OutputLayout &out) {
-  std::string s = to_lower_str(str);
-  if (s.empty() || s == "auto") { out = OutputLayout::Auto; return true; }
-  if (s == "anchor_first" || s == "bnc" || s == "transposed") {
-    out = OutputLayout::AnchorFirst; return true;
-  }
-  if (s == "channel_first" || s == "bcn" || s == "native") {
-    out = OutputLayout::ChannelFirst; return true;
-  }
-  return false;
-}
-
-bool parse_obb_e2e_layout(const std::string &str, ObbE2ELayout &out) {
-  std::string s = to_lower_str(str);
-  if (s.empty() || s == "xywh_conf_cls_angle") {
-    out = ObbE2ELayout::XYWH_CONF_CLS_ANGLE; return true;
-  }
-  if (s == "xywh_angle_conf_cls") { out = ObbE2ELayout::XYWH_ANGLE_CONF_CLS; return true; }
-  if (s == "xywh_angle_cls_conf") { out = ObbE2ELayout::XYWH_ANGLE_CLS_CONF; return true; }
   return false;
 }
 

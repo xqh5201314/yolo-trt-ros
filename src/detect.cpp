@@ -363,13 +363,6 @@ bool xmlrpc_get_double(XmlRpc::XmlRpcValue &dict, const std::string &key, double
   return false;
 }
 
-bool xmlrpc_get_int(XmlRpc::XmlRpcValue &dict, const std::string &key, int &out) {
-  if (!dict.hasMember(key)) return false;
-  if (dict[key].getType() != XmlRpc::XmlRpcValue::TypeInt) return false;
-  out = static_cast<int>(dict[key]);
-  return true;
-}
-
 bool xmlrpc_get_bool(XmlRpc::XmlRpcValue &dict, const std::string &key, bool &out) {
   if (!dict.hasMember(key)) return false;
   if (dict[key].getType() != XmlRpc::XmlRpcValue::TypeBoolean) return false;
@@ -381,26 +374,18 @@ std::string default_topic_prefix(yolo::TaskType task, const std::string &name, b
   if (!multi_model && task == yolo::TaskType::Detect) return "detection_result";
   if (!name.empty() && name != "default") return name + "_result";
   switch (task) {
-    case yolo::TaskType::Detect:
-      return "detection_result";
-    case yolo::TaskType::Segment:
-      return "segment_result";
-    case yolo::TaskType::Pose:
-      return "pose_result";
-    case yolo::TaskType::OBB:
-      return "obb_result";
-    case yolo::TaskType::Depth:
-      return "depth_vis";
-    default:
-      return "detection_result";
+    case yolo::TaskType::Detect:  return "detection_result";
+    case yolo::TaskType::Segment: return "segment_result";
+    case yolo::TaskType::Pose:    return "pose_result";
+    case yolo::TaskType::OBB:     return "obb_result";
+    case yolo::TaskType::Depth:   return "depth_vis";
+    default:                      return "detection_result";
   }
 }
 
-// Resolves (yolo_type / model_spec, optional explicit task_str) against the strict YOLO matrix.
 bool resolve_version_and_task(const std::string &model_str, bool has_explicit_task,
                               const std::string &task_str, yolo::ModelVersion &out_version,
-                              yolo::TaskType &out_task, yolo::HeadType &out_head,
-                              const std::string &ctx_label) {
+                              yolo::TaskType &out_task, const std::string &ctx_label) {
   yolo::TaskType explicit_task = yolo::TaskType::Detect;
   if (has_explicit_task && !yolo::parse_task_type(task_str, explicit_task)) {
     ROS_ERROR("%s has unknown task_type: %s", ctx_label.c_str(), task_str.c_str());
@@ -410,28 +395,24 @@ bool resolve_version_and_task(const std::string &model_str, bool has_explicit_ta
   yolo::ModelVersion ver = yolo::ModelVersion::Unknown;
   yolo::TaskType spec_task = yolo::TaskType::Detect;
   bool spec_has_task = false;
-  if (yolo::parse_model_spec(model_str, ver, spec_task, spec_has_task)) {
-    out_version = ver;
-    if (spec_has_task) {
-      if (has_explicit_task && explicit_task != spec_task) {
-        ROS_ERROR("%s task conflict: task='%s' vs model='%s' (%s)", ctx_label.c_str(),
-                  task_str.c_str(), model_str.c_str(), yolo::task_name(spec_task));
-        return false;
-      }
-      out_task = spec_task;
-    } else {
-      out_task = has_explicit_task ? explicit_task : yolo::TaskType::Detect;
-    }
-  } else if (has_explicit_task && explicit_task == yolo::TaskType::Depth &&
-             (model_str == "dense" || model_str == "depth")) {
-    out_version = yolo::ModelVersion::V26;
-    out_task = yolo::TaskType::Depth;
-  } else {
+  if (!yolo::parse_model_spec(model_str, ver, spec_task, spec_has_task)) {
     ROS_ERROR("%s has unknown yolo_type/model: %s", ctx_label.c_str(), model_str.c_str());
     return false;
   }
 
-  if (!yolo::resolve_head_for_model(out_version, out_task, out_head)) {
+  out_version = ver;
+  if (spec_has_task) {
+    if (has_explicit_task && explicit_task != spec_task) {
+      ROS_ERROR("%s task conflict: task='%s' vs model='%s' (%s)", ctx_label.c_str(),
+                task_str.c_str(), model_str.c_str(), yolo::task_name(spec_task));
+      return false;
+    }
+    out_task = spec_task;
+  } else {
+    out_task = has_explicit_task ? explicit_task : yolo::TaskType::Detect;
+  }
+
+  if (!yolo::is_model_task_supported(out_version, out_task)) {
     ROS_ERROR("%s: Model %s does not support task %s. Supported YOLO models for %s: %s",
               ctx_label.c_str(), yolo::version_name(out_version), yolo::task_name(out_task),
               yolo::task_name(out_task), yolo::supported_models_for_task(out_task).c_str());
@@ -463,70 +444,32 @@ bool parse_slot_from_xmlrpc(XmlRpc::XmlRpcValue &entry, size_t idx, ModelSlotCon
 
   std::string model_str = "YOLO26";
   if (!xmlrpc_get_string(entry, "model", model_str) &&
-      !xmlrpc_get_string(entry, "yolo_type", model_str) &&
-      !xmlrpc_get_string(entry, "head_type", model_str)) {
+      !xmlrpc_get_string(entry, "yolo_type", model_str)) {
     model_str = "YOLO26";
   }
 
   if (!resolve_version_and_task(model_str, has_task, task_str, out.model.version, out.model.task,
-                                out.model.head, ctx)) {
+                                ctx)) {
     return false;
   }
 
-  std::string layout_str = "auto";
-  if (xmlrpc_get_string(entry, "output_layout", layout_str)) {
-    if (!yolo::parse_output_layout(layout_str, out.model.layout)) {
-      ROS_ERROR("%s has unknown output_layout: %s", ctx.c_str(), layout_str.c_str());
-      return false;
-    }
-  }
-
-  std::string obb_layout_str = "xywh_conf_cls_angle";
-  if (xmlrpc_get_string(entry, "obb_e2e_layout", obb_layout_str)) {
-    if (!yolo::parse_obb_e2e_layout(obb_layout_str, out.model.obb_e2e_layout)) {
-      ROS_ERROR("%s has unknown obb_e2e_layout: %s", ctx.c_str(), obb_layout_str.c_str());
-      return false;
-    }
-  }
-
   double v = 0.0;
-  if (xmlrpc_get_double(entry, "confidence_threshold", v))
-    out.model.confidence_threshold = static_cast<float>(v);
-  else
-    out.model.confidence_threshold = 0.3f;
-
-  if (xmlrpc_get_double(entry, "nms_threshold", v))
-    out.model.nms_threshold = static_cast<float>(v);
-  else
-    out.model.nms_threshold = 0.45f;
-
-  if (xmlrpc_get_double(entry, "mask_threshold", v)) {
-    out.model.mask_threshold = static_cast<float>(v);
-    out.vis.mask_threshold = static_cast<float>(v);
-  }
+  out.model.confidence_threshold =
+      xmlrpc_get_double(entry, "confidence_threshold", v) ? static_cast<float>(v) : 0.3f;
+  out.model.nms_threshold =
+      xmlrpc_get_double(entry, "nms_threshold", v) ? static_cast<float>(v) : 0.45f;
+  if (xmlrpc_get_double(entry, "mask_threshold", v)) out.vis.mask_threshold = static_cast<float>(v);
   if (xmlrpc_get_double(entry, "mask_alpha", v)) out.vis.mask_alpha = static_cast<float>(v);
-
-  if (xmlrpc_get_double(entry, "keypoint_threshold", v)) {
-    out.model.keypoint_threshold = static_cast<float>(v);
+  if (xmlrpc_get_double(entry, "keypoint_threshold", v))
     out.vis.keypoint_threshold = static_cast<float>(v);
-  }
-
   if (xmlrpc_get_double(entry, "depth_min", v)) out.vis.depth_min = static_cast<float>(v);
   if (xmlrpc_get_double(entry, "depth_max", v)) out.vis.depth_max = static_cast<float>(v);
-
-  xmlrpc_get_int(entry, "num_classes", out.model.num_classes);
-  xmlrpc_get_int(entry, "num_keypoints", out.model.num_keypoints);
-  xmlrpc_get_int(entry, "keypoint_dim", out.model.keypoint_dim);
-  xmlrpc_get_int(entry, "depth_output_width", out.model.depth_output_width);
-  xmlrpc_get_int(entry, "depth_output_height", out.model.depth_output_height);
-  xmlrpc_get_bool(entry, "depth_is_metric", out.model.depth_is_metric);
   xmlrpc_get_bool(entry, "use_cuda_graph", out.model.use_cuda_graph);
 
   out.output_topic_prefix = default_topic_prefix(out.model.task, out.name, true);
   xmlrpc_get_string(entry, "output_topic_prefix", out.output_topic_prefix);
   out.depth_raw_topic_prefix = (out.name != "default") ? (out.name + "_raw") : "depth_raw";
   xmlrpc_get_string(entry, "depth_raw_topic_prefix", out.depth_raw_topic_prefix);
-
   return true;
 }
 
@@ -572,8 +515,8 @@ class YoloDetectNode {
       bool started =
           slot->cpm.start([model_cfg]() { return yolo::load(model_cfg); }, kNumCameras, slot->stream);
       if (!started) {
-        ROS_ERROR("Failed to load model '%s' (task=%s, head=%s, engine=%s).", cfg.name.c_str(),
-                  yolo::task_name(cfg.model.task), yolo::head_name(cfg.model.head),
+        ROS_ERROR("Failed to load model '%s' (model=%s, task=%s, engine=%s).", cfg.name.c_str(),
+                  yolo::version_name(cfg.model.version), yolo::task_name(cfg.model.task),
                   cfg.model.engine_file.c_str());
         slots_.clear();
         ros::shutdown();
@@ -593,10 +536,10 @@ class YoloDetectNode {
         }
       }
 
-      ROS_INFO("Loaded model '%s': model=%s, task=%s, head=%s, engine=%s, vis_topic=%s_{1..6}",
+      ROS_INFO("Loaded model '%s': model=%s, task=%s, engine=%s, vis_topic=%s_{1..6}",
                cfg.name.c_str(), yolo::version_name(cfg.model.version),
-               yolo::task_name(cfg.model.task), yolo::head_name(cfg.model.head),
-               cfg.model.engine_file.c_str(), cfg.output_topic_prefix.c_str());
+               yolo::task_name(cfg.model.task), cfg.model.engine_file.c_str(),
+               cfg.output_topic_prefix.c_str());
       slots_.push_back(std::move(slot));
     }
 
@@ -872,12 +815,10 @@ int main(int argc, char **argv) {
       slot_configs.push_back(std::move(cfg));
     }
   } else {
-    // 单模型向后兼容模式
+    // 单模型模式
     ModelSlotConfig cfg;
     std::string task_str = "detect";
     std::string yolo_type_str = "V26";
-    std::string layout_str = "auto";
-    std::string obb_layout_str = "xywh_conf_cls_angle";
     double confidence_threshold = 0.3;
     double nms_threshold = 0.45;
     double mask_threshold = 0.5;
@@ -890,39 +831,21 @@ int main(int argc, char **argv) {
     bool has_task_param = pnh.hasParam("task_type") || nh.hasParam("task_type");
     get_param("task_type", task_str, std::string("detect"));
     get_param("yolo_type", yolo_type_str, std::string("V26"));
-    get_param("output_layout", layout_str, std::string("auto"));
-    get_param("obb_e2e_layout", obb_layout_str, std::string("xywh_conf_cls_angle"));
     get_param("confidence_threshold", confidence_threshold, 0.3);
     get_param("nms_threshold", nms_threshold, 0.45);
     get_param("mask_threshold", mask_threshold, 0.5);
     get_param("keypoint_threshold", keypoint_threshold, 0.5);
     get_param("depth_min", depth_min, 0.0);
     get_param("depth_max", depth_max, 0.0);
-    get_param("num_classes", cfg.model.num_classes, -1);
-    get_param("num_keypoints", cfg.model.num_keypoints, -1);
-    get_param("keypoint_dim", cfg.model.keypoint_dim, 3);
-    get_param("depth_output_width", cfg.model.depth_output_width, 0);
-    get_param("depth_output_height", cfg.model.depth_output_height, 0);
-    get_param("depth_is_metric", cfg.model.depth_is_metric, true);
     get_param("use_cuda_graph", cfg.model.use_cuda_graph, false);
 
     if (!resolve_version_and_task(yolo_type_str, has_task_param, task_str, cfg.model.version,
-                                  cfg.model.task, cfg.model.head, "single_model")) {
-      return -1;
-    }
-    if (!yolo::parse_output_layout(layout_str, cfg.model.layout)) {
-      ROS_ERROR("Unknown output_layout: %s", layout_str.c_str());
-      return -1;
-    }
-    if (!yolo::parse_obb_e2e_layout(obb_layout_str, cfg.model.obb_e2e_layout)) {
-      ROS_ERROR("Unknown obb_e2e_layout: %s", obb_layout_str.c_str());
+                                  cfg.model.task, "single_model")) {
       return -1;
     }
 
     cfg.model.confidence_threshold = static_cast<float>(confidence_threshold);
     cfg.model.nms_threshold = static_cast<float>(nms_threshold);
-    cfg.model.mask_threshold = static_cast<float>(mask_threshold);
-    cfg.model.keypoint_threshold = static_cast<float>(keypoint_threshold);
     cfg.vis.mask_threshold = static_cast<float>(mask_threshold);
     cfg.vis.keypoint_threshold = static_cast<float>(keypoint_threshold);
     cfg.vis.depth_min = static_cast<float>(depth_min);

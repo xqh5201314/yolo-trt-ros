@@ -7,14 +7,14 @@
 ## 核心特性
 
 - **极简 6 文件扁平架构（零子目录）**：
-  - 核心库与 ROS 节点全部收口为 6 个扁平文件（~3,960 行），对外仅暴露单一公开头文件 [`src/yolo.hpp`](src/yolo.hpp)（189 行），阅读、集成与二次开发零心智负担。
+  - 核心库与 ROS 节点全部收口为 6 个扁平文件（~3,500 行），对外仅暴露单一公开头文件 [`src/yolo.hpp`](src/yolo.hpp)（130 行、`ModelConfig` 仅 6 个字段），只认标准 Ultralytics YOLO 官方格式，阅读、集成与二次开发零心智负担。
 - **TensorRT 8 & TensorRT 10 双版本统一封装**：
   - 在 [`src/infer.hpp`](src/infer.hpp) / [`src/infer.cu`](src/infer.cu) 中通过编译宏自动切换 TRT 8（`enqueueV2` / Binding API）与 TRT 10（`enqueueV3` / IOTensor API），并内置头文件版本 `static_assert` 强校验。
 - **Plan-A CUDA Graph 加速与自动回退**：
   - 针对固定相机分辨率 / 固定批大小场景，在 [`src/infer.cu`](src/infer.cu) 中原生支持 CUDA Graph 捕获与回放（`ModelConfig::use_cuda_graph = true`）。
   - 使用私有非阻塞捕获流 + `cudaStreamCaptureModeThreadLocal`，按 `(input_dims, bindings)` 缓存最多 8 组 `cudaGraphExec_t`（自动兼容 Batch=1 与 Batch=6 混跑），遇不支持动态算子自动透明回退到标准 `enqueueV2/V3`。
 - **五大视觉任务统一接口 (`ITaskInfer`)**：严格校验 YOLO 模型与任务支持矩阵（不包含分类 Cls、语义分割 Sem、YOLOv6/v7/v9 及非 YOLO 模型）：
-  - **目标检测 (Detect)**：`YOLOv3`、`YOLOv5`、`YOLOv8`、`YOLOv10`、`YOLO11`、`YOLO12`、`YOLO13`、`YOLO26`（+ 兼容 `YoloX`）
+  - **目标检测 (Detect)**：`YOLOv3`、`YOLOv5`、`YOLOv8`、`YOLOv10`、`YOLO11`、`YOLO12`、`YOLO13`、`YOLO26`
   - **实例分割 (Segment)**：`YOLOv8-Seg`、`YOLOv11-Seg`、`YOLO26-Seg`
   - **姿态估计 (Pose)**：`YOLOv8-Pose`、`YOLOv11-Pose`、`YOLO26-Pose`
   - **旋转目标框 (OBB)**：`YOLOv8-OBB`、`YOLOv11-OBB`、`YOLO26-OBB`
@@ -22,7 +22,7 @@
 - **全流程 CUDA 加速预处理与后处理（[`src/yolo.cu`](src/yolo.cu)）**：
   - **单核融合预处理**：Letterbox 仿射变换 + 双线性插值 + BGR→RGB + 归一化 + HWC→CHW 融合在单一 GPU Kernel 内完成。
   - **多模型共享显存输入**：通过 `yolo::Image::from_gpu(...)` 让 6 路原图仅执行 **1 次** H2D 上传，N 个并发模型直接复用同一份显存原图。
-  - **输出布局自动识别（`OutputLayout::Auto`）**：原生未转置 `[B, C, N]` 与转置后 `[B, N, C]` 均无需额外配置即可自动推理。
+  - **输出布局自动识别**：原生未转置 `[B, C, N]` 与转置后 `[B, N, C]` 均零配置自动识别推理。
   - **Segment 双输出按张量秩自动绑定**：自动区分 3D `det` + 4D `proto`，屏蔽 TRT 8 与 TRT 10 输出绑定顺序相反的差异；GPU ROI 掩码解码大幅节省显存与算力。
   - **GPU 并行 NMS**：内置 AABB FastNMS 与无分支高斯协方差 ProbIoU 旋转 NMS。
   - **Depth GPU 双线性反 Letterbox 还原**：裁除灰边并无畸变还原原始分辨率米制深度图（对比 PyTorch 参考均值误差 `< 0.01 m`）。
@@ -63,9 +63,9 @@ flowchart TD
 
 ## 模型 × 任务支持矩阵
 
-| 任务 (`TaskType`) | 支持的 YOLO 模型 | 解码头 (`HeadType`) | 引擎输出结构 |
+| 任务 (`TaskType`) | 支持的 YOLO 模型 | 解码模式 | 引擎输出结构 |
 | :--- | :--- | :--- | :--- |
-| **目标检测 (Detect)** | `YOLOv3`, `YOLOv5`, `YOLOv8`, `YOLOv10`, `YOLO11`, `YOLO12`, `YOLO13`, `YOLO26` (+ `YoloX`) | `V5` / `X` / `V8` / `V26` | 1 个张量（`[B, N, C]` 或 `[B, C, N]`；E2E 为 `[B, 300, 6]`） |
+| **目标检测 (Detect)** | `YOLOv3`, `YOLOv5`, `YOLOv8`, `YOLOv10`, `YOLO11`, `YOLO12`, `YOLO13`, `YOLO26` | `V5` / `V8` / `V26` | 1 个张量（`[B, N, C]` 或 `[B, C, N]`；E2E 为 `[B, 300, 6]`） |
 | **实例分割 (Segment)** | `YOLOv8-Seg`, `YOLOv11-Seg`, `YOLO26-Seg` | `V8` / `V26` | 2 个张量（3D `det` + 4D `proto`，绑定顺序无关） |
 | **姿态估计 (Pose)** | `YOLOv8-Pose`, `YOLOv11-Pose`, `YOLO26-Pose` | `V8` / `V26` | 1 个张量（`[B, N, 4+nc+3K]` 或 E2E `[B, 300, 57]`） |
 | **旋转框 (OBB)** | `YOLOv8-OBB`, `YOLOv11-OBB`, `YOLO26-OBB` | `V8` / `V26` | 1 个张量（`[B, N, 4+nc+1]` 或 E2E `[B, 300, 7]`） |
@@ -88,7 +88,6 @@ yolo::ModelConfig cfg;
 cfg.engine_file = "yolo26n-seg.engine";
 cfg.version = yolo::ModelVersion::V26;
 cfg.task = yolo::TaskType::Segment;
-cfg.layout = yolo::OutputLayout::Auto;  // 自动兼容 [B,N,C] 与 [B,C,N]
 cfg.confidence_threshold = 0.25f;
 cfg.nms_threshold = 0.45f;
 cfg.use_cuda_graph = true;              // 固定分辨率场景推荐开启 Plan-A CUDA Graph
