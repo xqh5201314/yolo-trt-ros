@@ -70,7 +70,8 @@ struct ObjectResult {
 
 struct DepthResult {
   int width = 0, height = 0;
-  std::vector<float> data;  // Row-major H x W float32 metric depth (meters)
+  std::vector<float> data;          // Row-major H x W float32 metric depth (meters)
+  const float *gpu_data = nullptr;  // Device float32 pointer (valid until next forwards())
 };
 
 struct FrameResult {
@@ -86,6 +87,7 @@ struct ModelConfig {
   float confidence_threshold = 0.25f;
   float nms_threshold = 0.45f;
   bool use_cuda_graph = false;
+  bool depth_host_copy = true;  // false skips full-res D2H copy in DepthTask (keeps depth on GPU)
 };
 
 struct InferTiming {
@@ -124,6 +126,64 @@ bool parse_model_version(const std::string &str, ModelVersion &out);
 bool parse_task_type(const std::string &str, TaskType &out);
 bool parse_model_spec(const std::string &str, ModelVersion &out_version, TaskType &out_task,
                       bool &out_task_specified);
+
+// ============================================================================
+// GPU-Accelerated Batch JPEG Decode (nvJPEG) & Multi-Camera Grid Rendering
+// ============================================================================
+
+struct DecodedGpuImage {
+  uint8_t *gpu_bgr = nullptr;  // Device BGR8 pointer owned by decoder until next decode_batch()
+  int width = 0;
+  int height = 0;
+};
+
+class IGpuJpegDecoder {
+ public:
+  virtual ~IGpuJpegDecoder() = default;
+  // Decodes a batch of compressed JPEG bitstreams directly to device BGR8 buffers.
+  // Returns false if any bitstream is unsupported (caller may fall back to CPU decode).
+  virtual bool decode_batch(const std::vector<const uint8_t *> &bitstreams,
+                            const std::vector<size_t> &lengths,
+                            std::vector<DecodedGpuImage> &out_images,
+                            void *stream = nullptr) = 0;
+};
+
+std::shared_ptr<IGpuJpegDecoder> create_gpu_jpeg_decoder(int max_batch = 6);
+
+struct GridMaskOverlay {
+  int cam_index = 0;
+  int src_w = 0, src_h = 0;
+  int roi_l = 0, roi_t = 0, roi_r = 0, roi_b = 0;
+  int mask_w = 0, mask_h = 0;
+  const uint8_t *mask_data = nullptr;
+  uint8_t b = 0, g = 0, r = 0;
+  uint8_t threshold_u8 = 128;
+  uint8_t alpha_u8 = 115;
+};
+
+class IGpuGridRenderer {
+ public:
+  virtual ~IGpuGridRenderer() = default;
+
+  // Downscales N GPU BGR8 cameras into a (grid_rows * tile_h) x (grid_cols * tile_w) BGR8 grid,
+  // blends Segment masks directly on GPU, and copies the compact mosaic into host_grid_bgr.
+  virtual bool render_bgr_grid(const std::vector<Image> &gpu_images,
+                               const std::vector<GridMaskOverlay> &masks, int grid_cols,
+                               int grid_rows, int tile_w, int tile_h, uint8_t *host_grid_bgr,
+                               void *stream = nullptr) = 0;
+
+  // Downscales N GPU float32 depth maps on GPU, normalizes per camera (or clips to
+  // [depth_min, depth_max] when depth_max > depth_min), applies Turbo colormap via constant-memory
+  // LUT on GPU, and copies the compact BGR8 mosaic into host_grid_bgr.
+  virtual bool render_depth_grid(const std::vector<const float *> &gpu_depths,
+                                 const std::vector<int> &src_widths,
+                                 const std::vector<int> &src_heights, float depth_min,
+                                 float depth_max, int grid_cols, int grid_rows, int tile_w,
+                                 int tile_h, uint8_t *host_grid_bgr,
+                                 void *stream = nullptr) = 0;
+};
+
+std::shared_ptr<IGpuGridRenderer> create_gpu_grid_renderer();
 
 }  // namespace yolo
 

@@ -1,9 +1,11 @@
 #include "yolo.hpp"
 
 #include <cuda_runtime.h>
+#include <nvjpeg.h>
 
 #include <cctype>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -1251,7 +1253,9 @@ class DepthTask : public YoloTaskBase {
       total_floats += static_cast<size_t>(images[ib].width) * images[ib].height;
     }
     output_depth_.gpu(total_floats);
-    output_depth_.cpu(total_floats);
+    if (config_.depth_host_copy) {
+      output_depth_.cpu(total_floats);
+    }
 
     std::vector<void *> bindings(trt_->num_bindings(), nullptr);
     bindings[input_binding_index_] = input_buffer_.gpu();
@@ -1271,9 +1275,11 @@ class DepthTask : public YoloTaskBase {
           images[ib].height));
     }
 
-    yoloCheckRuntime(cudaMemcpyAsync(output_depth_.cpu(), output_depth_.gpu(),
-                                     total_floats * sizeof(float), cudaMemcpyDeviceToHost,
-                                     stream_));
+    if (config_.depth_host_copy) {
+      yoloCheckRuntime(cudaMemcpyAsync(output_depth_.cpu(), output_depth_.gpu(),
+                                       total_floats * sizeof(float), cudaMemcpyDeviceToHost,
+                                       stream_));
+    }
     yoloCheckRuntime(cudaEventRecord(ev_post_, stream_));
     yoloCheckRuntime(cudaStreamSynchronize(stream_));
 
@@ -1284,8 +1290,11 @@ class DepthTask : public YoloTaskBase {
       auto depth = std::make_shared<DepthResult>();
       depth->width = images[ib].width;
       depth->height = images[ib].height;
-      const float *src = output_depth_.cpu() + out_offsets[ib];
-      depth->data.assign(src, src + static_cast<size_t>(depth->width) * depth->height);
+      depth->gpu_data = output_depth_.gpu() + out_offsets[ib];
+      if (config_.depth_host_copy) {
+        const float *src = output_depth_.cpu() + out_offsets[ib];
+        depth->data.assign(src, src + static_cast<size_t>(depth->width) * depth->height);
+      }
       results[ib].depth = std::move(depth);
     }
     float cpu_ms =
@@ -1436,6 +1445,695 @@ bool parse_model_spec(const std::string &str, ModelVersion &out_version, TaskTyp
     return true;
   }
   return false;
+}
+
+// ============================================================================
+// 6. GPU Batch JPEG Decoder (nvJPEG) & GPU Multi-Camera Grid Renderer
+// ============================================================================
+
+namespace {
+
+static __constant__ uint8_t kTurboLutBGR[256][3] = {
+    {59,18,48}, {67,21,50}, {74,24,51}, {81,27,52},
+    {88,30,53}, {95,33,54}, {102,36,55}, {109,39,56},
+    {115,42,57}, {121,45,58}, {128,47,59}, {134,50,60},
+    {139,53,61}, {145,56,62}, {151,59,63}, {156,62,63},
+    {162,64,64}, {167,67,65}, {172,70,65}, {177,73,66},
+    {181,75,66}, {186,78,67}, {191,81,68}, {195,84,68},
+    {199,86,68}, {203,89,69}, {207,92,69}, {211,94,69},
+    {214,97,70}, {218,100,70}, {221,102,70}, {224,105,70},
+    {227,107,70}, {230,110,71}, {233,113,71}, {235,115,71},
+    {238,118,71}, {240,120,71}, {242,123,71}, {244,125,70},
+    {246,128,70}, {248,130,70}, {250,133,70}, {251,135,70},
+    {252,138,69}, {253,140,69}, {254,143,68}, {254,145,67},
+    {255,148,66}, {255,150,65}, {255,153,64}, {254,155,62},
+    {254,158,61}, {253,160,59}, {252,163,58}, {251,165,56},
+    {250,168,55}, {248,171,53}, {247,173,51}, {245,175,49},
+    {244,178,47}, {242,180,46}, {240,183,44}, {238,185,42},
+    {235,188,40}, {233,190,39}, {231,192,37}, {228,195,35},
+    {226,197,34}, {223,199,32}, {221,201,31}, {218,203,30},
+    {216,205,28}, {213,208,27}, {210,210,26}, {208,212,26},
+    {205,213,25}, {202,215,24}, {200,217,24}, {197,219,24},
+    {194,221,24}, {192,222,24}, {189,224,24}, {187,226,25},
+    {185,227,25}, {182,228,26}, {180,230,28}, {178,231,29},
+    {175,233,31}, {172,234,32}, {170,235,34}, {167,236,37},
+    {164,238,39}, {161,239,42}, {158,240,44}, {155,241,47},
+    {152,242,50}, {148,243,53}, {145,244,56}, {142,245,60},
+    {138,246,63}, {135,247,67}, {132,248,70}, {128,248,74},
+    {125,249,78}, {122,250,82}, {118,250,85}, {115,251,89},
+    {111,252,93}, {108,252,97}, {105,253,101}, {102,253,105},
+    {98,254,109}, {95,254,113}, {92,254,117}, {89,254,121},
+    {86,255,125}, {83,255,128}, {81,255,132}, {78,255,136},
+    {75,255,139}, {73,255,143}, {71,255,146}, {68,254,150},
+    {66,254,153}, {64,254,156}, {63,253,159}, {61,253,161},
+    {60,252,164}, {58,252,167}, {57,251,169}, {56,251,172},
+    {55,250,175}, {54,249,177}, {54,248,180}, {53,247,183},
+    {53,246,185}, {52,245,188}, {52,244,190}, {52,243,193},
+    {52,241,195}, {52,240,198}, {52,239,200}, {52,237,203},
+    {52,236,205}, {52,234,208}, {53,233,210}, {53,231,212},
+    {53,229,215}, {54,228,217}, {54,226,219}, {55,224,221},
+    {55,223,223}, {55,221,225}, {56,219,227}, {56,217,229},
+    {57,215,231}, {57,213,233}, {57,211,235}, {58,209,236},
+    {58,207,238}, {58,205,239}, {58,203,241}, {58,201,242},
+    {58,199,244}, {58,197,245}, {58,195,246}, {58,193,247},
+    {57,190,248}, {57,188,249}, {57,186,250}, {56,184,251},
+    {55,182,251}, {54,179,252}, {54,177,252}, {53,174,253},
+    {52,172,253}, {51,169,254}, {50,167,254}, {49,164,254},
+    {48,161,254}, {47,158,254}, {45,155,254}, {44,153,254},
+    {43,150,254}, {42,147,254}, {41,144,254}, {39,141,253},
+    {38,138,253}, {37,135,252}, {35,132,252}, {34,129,251},
+    {33,126,251}, {31,123,250}, {30,120,249}, {29,117,249},
+    {28,114,248}, {26,111,247}, {25,108,246}, {24,105,245},
+    {23,102,244}, {21,99,243}, {20,96,242}, {19,93,241},
+    {18,91,240}, {17,88,239}, {16,85,237}, {15,83,236},
+    {14,80,235}, {13,78,234}, {12,75,232}, {12,73,231},
+    {11,71,229}, {10,69,228}, {10,67,226}, {9,65,225},
+    {8,63,223}, {8,61,221}, {7,59,220}, {7,57,218},
+    {6,55,216}, {6,53,214}, {5,51,212}, {5,49,210},
+    {5,47,208}, {4,45,206}, {4,43,204}, {4,42,202},
+    {3,40,200}, {3,38,197}, {3,37,195}, {2,35,193},
+    {2,33,190}, {2,32,188}, {2,30,185}, {2,29,183},
+    {1,27,180}, {1,26,178}, {1,24,175}, {1,23,172},
+    {1,22,169}, {1,20,167}, {1,19,164}, {1,18,161},
+    {1,16,158}, {1,15,155}, {1,14,152}, {1,13,149},
+    {1,11,146}, {1,10,142}, {2,9,139}, {2,8,136},
+    {2,7,133}, {2,6,129}, {2,5,126}, {3,4,122}};
+
+struct GpuMaskDesc {
+  int tile_x1, tile_y1, tile_x2, tile_y2;
+  float tile_x1_f, tile_y1_f, inv_roi_w_f, inv_roi_h_f;
+  int mask_w, mask_h;
+  size_t byte_offset;
+  uint8_t b, g, r, threshold_u8;
+  int alpha_u8;
+};
+
+__device__ __forceinline__ int float_to_ordered_int(float f) {
+  int bits = __float_as_int(f);
+  return (bits >= 0) ? bits : (bits ^ 0x7fffffff);
+}
+
+__device__ __forceinline__ float ordered_int_to_float(int i) {
+  int bits = (i >= 0) ? i : (i ^ 0x7fffffff);
+  return __int_as_float(bits);
+}
+
+static __global__ void downsample_bgr_to_grid_kernel(const uint8_t *src_bgr, int src_w, int src_h,
+                                                     uint8_t *grid_bgr, int grid_w, int dst_x0,
+                                                     int dst_y0, int tile_w, int tile_h) {
+  int tx = blockIdx.x * blockDim.x + threadIdx.x;
+  int ty = blockIdx.y * blockDim.y + threadIdx.y;
+  if (tx >= tile_w || ty >= tile_h) return;
+
+  uint8_t *dst = grid_bgr + (static_cast<size_t>(dst_y0 + ty) * grid_w + (dst_x0 + tx)) * 3;
+  const float scale_x = static_cast<float>(src_w) / static_cast<float>(tile_w);
+  const float scale_y = static_cast<float>(src_h) / static_cast<float>(tile_h);
+
+  if (src_w > tile_w && src_h > tile_h) {
+    int x0 = max(0, static_cast<int>(floorf(tx * scale_x)));
+    int x1 = min(src_w, max(x0 + 1, static_cast<int>(ceilf((tx + 1) * scale_x))));
+    int y0 = max(0, static_cast<int>(floorf(ty * scale_y)));
+    int y1 = min(src_h, max(y0 + 1, static_cast<int>(ceilf((ty + 1) * scale_y))));
+    int step_x = max(1, (x1 - x0) / 8);
+    int step_y = max(1, (y1 - y0) / 8);
+    int sum_b = 0, sum_g = 0, sum_r = 0, cnt = 0;
+    for (int sy = y0; sy < y1; sy += step_y) {
+      const uint8_t *row = src_bgr + static_cast<size_t>(sy) * src_w * 3;
+      for (int sx = x0; sx < x1; sx += step_x) {
+        const uint8_t *p = row + sx * 3;
+        sum_b += p[0];
+        sum_g += p[1];
+        sum_r += p[2];
+        ++cnt;
+      }
+    }
+    int half = cnt >> 1;
+    dst[0] = static_cast<uint8_t>((sum_b + half) / cnt);
+    dst[1] = static_cast<uint8_t>((sum_g + half) / cnt);
+    dst[2] = static_cast<uint8_t>((sum_r + half) / cnt);
+  } else {
+    float sx = fminf(fmaxf((tx + 0.5f) * scale_x - 0.5f, 0.0f), static_cast<float>(src_w - 1));
+    float sy = fminf(fmaxf((ty + 0.5f) * scale_y - 0.5f, 0.0f), static_cast<float>(src_h - 1));
+    int x0 = static_cast<int>(floorf(sx));
+    int y0 = static_cast<int>(floorf(sy));
+    int x1 = min(x0 + 1, src_w - 1);
+    int y1 = min(y0 + 1, src_h - 1);
+    float lx = sx - x0, ly = sy - y0;
+    float w00 = (1.0f - lx) * (1.0f - ly);
+    float w01 = lx * (1.0f - ly);
+    float w10 = (1.0f - lx) * ly;
+    float w11 = lx * ly;
+    const uint8_t *p00 = src_bgr + (static_cast<size_t>(y0) * src_w + x0) * 3;
+    const uint8_t *p01 = src_bgr + (static_cast<size_t>(y0) * src_w + x1) * 3;
+    const uint8_t *p10 = src_bgr + (static_cast<size_t>(y1) * src_w + x0) * 3;
+    const uint8_t *p11 = src_bgr + (static_cast<size_t>(y1) * src_w + x1) * 3;
+    for (int ch = 0; ch < 3; ++ch) {
+      float v = w00 * p00[ch] + w01 * p01[ch] + w10 * p10[ch] + w11 * p11[ch];
+      dst[ch] = static_cast<uint8_t>(min(255, max(0, static_cast<int>(v + 0.5f))));
+    }
+  }
+}
+
+static __global__ void blend_grid_masks_kernel(uint8_t *grid_bgr, int grid_cols, int grid_w,
+                                               int tile_w, int tile_h, const int *cam_offsets,
+                                               const GpuMaskDesc *descs,
+                                               const uint8_t *mask_bytes) {
+  int tx = blockIdx.x * blockDim.x + threadIdx.x;
+  int ty = blockIdx.y * blockDim.y + threadIdx.y;
+  int cam = blockIdx.z;
+  if (tx >= tile_w || ty >= tile_h) return;
+
+  int start = cam_offsets[cam];
+  int end = cam_offsets[cam + 1];
+  if (start >= end) return;
+
+  int dst_x = (cam % grid_cols) * tile_w + tx;
+  int dst_y = (cam / grid_cols) * tile_h + ty;
+  uint8_t *dst = grid_bgr + (static_cast<size_t>(dst_y) * grid_w + dst_x) * 3;
+
+  bool touched = false;
+  int b = 0, g = 0, r = 0;
+
+  for (int i = start; i < end; ++i) {
+    const GpuMaskDesc m = descs[i];
+    if (tx < m.tile_x1 || tx >= m.tile_x2 || ty < m.tile_y1 || ty >= m.tile_y2) continue;
+
+    float u = ((tx + 0.5f - m.tile_x1_f) * m.inv_roi_w_f) * m.mask_w - 0.5f;
+    float v = ((ty + 0.5f - m.tile_y1_f) * m.inv_roi_h_f) * m.mask_h - 0.5f;
+    u = fminf(fmaxf(u, 0.0f), static_cast<float>(m.mask_w - 1));
+    v = fminf(fmaxf(v, 0.0f), static_cast<float>(m.mask_h - 1));
+    int x0 = static_cast<int>(floorf(u));
+    int y0 = static_cast<int>(floorf(v));
+    int x1 = min(x0 + 1, m.mask_w - 1);
+    int y1 = min(y0 + 1, m.mask_h - 1);
+    float lx = u - x0, ly = v - y0;
+
+    const uint8_t *mp = mask_bytes + m.byte_offset;
+    float m00 = mp[y0 * m.mask_w + x0];
+    float m01 = mp[y0 * m.mask_w + x1];
+    float m10 = mp[y1 * m.mask_w + x0];
+    float m11 = mp[y1 * m.mask_w + x1];
+    float prob = (1.0f - ly) * ((1.0f - lx) * m00 + lx * m01) +
+                 ly * ((1.0f - lx) * m10 + lx * m11);
+    if (prob < static_cast<float>(m.threshold_u8)) continue;
+
+    if (!touched) {
+      b = dst[0];
+      g = dst[1];
+      r = dst[2];
+      touched = true;
+    }
+    int ia = 256 - m.alpha_u8;
+    b = (b * ia + static_cast<int>(m.b) * m.alpha_u8) >> 8;
+    g = (g * ia + static_cast<int>(m.g) * m.alpha_u8) >> 8;
+    r = (r * ia + static_cast<int>(m.r) * m.alpha_u8) >> 8;
+  }
+
+  if (touched) {
+    dst[0] = static_cast<uint8_t>(b);
+    dst[1] = static_cast<uint8_t>(g);
+    dst[2] = static_cast<uint8_t>(r);
+  }
+}
+
+static __global__ void downsample_depth_and_minmax_kernel(const float *src_depth, int src_w,
+                                                          int src_h, float *dst_tile, int tile_w,
+                                                          int tile_h, int *d_min_int,
+                                                          int *d_max_int) {
+  int tx = blockIdx.x * blockDim.x + threadIdx.x;
+  int ty = blockIdx.y * blockDim.y + threadIdx.y;
+  int tid = threadIdx.y * blockDim.x + threadIdx.x;
+
+  __shared__ float smin[256];
+  __shared__ float smax[256];
+
+  float local_min = 3.402823466e+38f;
+  float local_max = -3.402823466e+38f;
+
+  if (tx < tile_w && ty < tile_h) {
+    const float scale_x = static_cast<float>(src_w) / static_cast<float>(tile_w);
+    const float scale_y = static_cast<float>(src_h) / static_cast<float>(tile_h);
+    float val = 0.0f;
+    bool valid = false;
+
+    if (src_w > tile_w && src_h > tile_h) {
+      int x0 = max(0, static_cast<int>(floorf(tx * scale_x)));
+      int x1 = min(src_w, max(x0 + 1, static_cast<int>(ceilf((tx + 1) * scale_x))));
+      int y0 = max(0, static_cast<int>(floorf(ty * scale_y)));
+      int y1 = min(src_h, max(y0 + 1, static_cast<int>(ceilf((ty + 1) * scale_y))));
+      int step_x = max(1, (x1 - x0) / 8);
+      int step_y = max(1, (y1 - y0) / 8);
+      float sum = 0.0f;
+      int cnt = 0;
+      for (int sy = y0; sy < y1; sy += step_y) {
+        const float *row = src_depth + static_cast<size_t>(sy) * src_w;
+        for (int sx = x0; sx < x1; sx += step_x) {
+          float v = row[sx];
+          if (isfinite(v)) {
+            sum += v;
+            ++cnt;
+          }
+        }
+      }
+      if (cnt > 0) {
+        val = sum / static_cast<float>(cnt);
+        valid = true;
+      }
+    } else {
+      float sx = fminf(fmaxf((tx + 0.5f) * scale_x - 0.5f, 0.0f), static_cast<float>(src_w - 1));
+      float sy = fminf(fmaxf((ty + 0.5f) * scale_y - 0.5f, 0.0f), static_cast<float>(src_h - 1));
+      int x0 = static_cast<int>(floorf(sx));
+      int y0 = static_cast<int>(floorf(sy));
+      int x1 = min(x0 + 1, src_w - 1);
+      int y1 = min(y0 + 1, src_h - 1);
+      float lx = sx - x0, ly = sy - y0;
+      float v00 = src_depth[static_cast<size_t>(y0) * src_w + x0];
+      float v01 = src_depth[static_cast<size_t>(y0) * src_w + x1];
+      float v10 = src_depth[static_cast<size_t>(y1) * src_w + x0];
+      float v11 = src_depth[static_cast<size_t>(y1) * src_w + x1];
+      val = (1.0f - ly) * ((1.0f - lx) * v00 + lx * v01) +
+            ly * ((1.0f - lx) * v10 + lx * v11);
+      valid = isfinite(val);
+    }
+
+    dst_tile[ty * tile_w + tx] = val;
+    if (valid) {
+      local_min = val;
+      local_max = val;
+    }
+  }
+
+  smin[tid] = local_min;
+  smax[tid] = local_max;
+  __syncthreads();
+
+  for (int stride = 128; stride > 0; stride >>= 1) {
+    if (tid < stride) {
+      smin[tid] = fminf(smin[tid], smin[tid + stride]);
+      smax[tid] = fmaxf(smax[tid], smax[tid + stride]);
+    }
+    __syncthreads();
+  }
+
+  if (tid == 0 && smin[0] <= smax[0]) {
+    atomicMin(d_min_int, float_to_ordered_int(smin[0]));
+    atomicMax(d_max_int, float_to_ordered_int(smax[0]));
+  }
+}
+
+static __global__ void depth_tiles_to_turbo_grid_kernel(const float *depth_tiles,
+                                                        const int *d_min_int, const int *d_max_int,
+                                                        const uint8_t *valid_mask, float fixed_min,
+                                                        float fixed_max, uint8_t *grid_bgr,
+                                                        int grid_cols, int grid_w, int tile_w,
+                                                        int tile_h) {
+  int tx = blockIdx.x * blockDim.x + threadIdx.x;
+  int ty = blockIdx.y * blockDim.y + threadIdx.y;
+  int cam = blockIdx.z;
+  if (tx >= tile_w || ty >= tile_h || !valid_mask[cam]) return;
+
+  float dmin = fixed_min;
+  float dmax = fixed_max;
+  if (!(dmax > dmin)) {
+    int imin = d_min_int[cam];
+    int imax = d_max_int[cam];
+    if (imin == INT_MAX || imax == INT_MIN) {
+      dmin = 0.0f;
+      dmax = 1.0f;
+    } else {
+      dmin = ordered_int_to_float(imin);
+      dmax = ordered_int_to_float(imax);
+      if (!(dmax > dmin) || !isfinite(dmin) || !isfinite(dmax)) {
+        dmin = 0.0f;
+        dmax = 1.0f;
+      }
+    }
+  }
+
+  float val = depth_tiles[static_cast<size_t>(cam) * tile_w * tile_h + ty * tile_w + tx];
+  float scaled = isfinite(val) ? ((val - dmin) * (255.0f / (dmax - dmin))) : 0.0f;
+  int idx = max(0, min(255, static_cast<int>(rintf(scaled))));
+
+  int dst_x = (cam % grid_cols) * tile_w + tx;
+  int dst_y = (cam / grid_cols) * tile_h + ty;
+  uint8_t *dst = grid_bgr + (static_cast<size_t>(dst_y) * grid_w + dst_x) * 3;
+  dst[0] = kTurboLutBGR[idx][0];
+  dst[1] = kTurboLutBGR[idx][1];
+  dst[2] = kTurboLutBGR[idx][2];
+}
+
+class GpuJpegDecoderImpl : public IGpuJpegDecoder {
+ public:
+  explicit GpuJpegDecoderImpl(int max_batch) {
+    if (nvjpegCreateSimple(&handle_) != NVJPEG_STATUS_SUCCESS) {
+      handle_ = nullptr;
+      return;
+    }
+    if (nvjpegJpegStateCreate(handle_, &state_) != NVJPEG_STATUS_SUCCESS) {
+      nvjpegDestroy(handle_);
+      handle_ = nullptr;
+      state_ = nullptr;
+      return;
+    }
+    int reserve_n = max_batch > 0 ? max_batch : 6;
+    gpu_buffers_.reserve(reserve_n);
+    for (int i = 0; i < reserve_n; ++i) {
+      gpu_buffers_.push_back(std::make_unique<trt::Memory<uint8_t>>());
+    }
+    valid_ = true;
+  }
+
+  ~GpuJpegDecoderImpl() override {
+    gpu_buffers_.clear();
+    if (state_ != nullptr) {
+      nvjpegJpegStateDestroy(state_);
+      state_ = nullptr;
+    }
+    if (handle_ != nullptr) {
+      nvjpegDestroy(handle_);
+      handle_ = nullptr;
+    }
+  }
+
+  bool is_valid() const { return valid_; }
+
+  bool decode_batch(const std::vector<const uint8_t *> &bitstreams,
+                    const std::vector<size_t> &lengths, std::vector<DecodedGpuImage> &out_images,
+                    void *stream = nullptr) override {
+    if (!valid_ || bitstreams.empty() || bitstreams.size() != lengths.size()) return false;
+
+    const int batch_size = static_cast<int>(bitstreams.size());
+    while (static_cast<int>(gpu_buffers_.size()) < batch_size) {
+      gpu_buffers_.push_back(std::make_unique<trt::Memory<uint8_t>>());
+    }
+
+    std::vector<nvjpegImage_t> nv_out(batch_size);
+    std::vector<int> img_w(batch_size, 0);
+    std::vector<int> img_h(batch_size, 0);
+    int max_w = 0, max_h = 0;
+    nvjpegChromaSubsampling_t first_css = NVJPEG_CSS_UNKNOWN;
+    bool uniform_css = true;
+
+    for (int i = 0; i < batch_size; ++i) {
+      const uint8_t *bs = bitstreams[i];
+      size_t len = lengths[i];
+      if (!bs || len < 2 || bs[0] != 0xFF || bs[1] != 0xD8) return false;
+
+      int n_comp = 0;
+      nvjpegChromaSubsampling_t css = NVJPEG_CSS_UNKNOWN;
+      int widths[NVJPEG_MAX_COMPONENT] = {0};
+      int heights[NVJPEG_MAX_COMPONENT] = {0};
+      if (nvjpegGetImageInfo(handle_, bs, len, &n_comp, &css, widths, heights) !=
+          NVJPEG_STATUS_SUCCESS) {
+        return false;
+      }
+      if (n_comp < 1 || widths[0] <= 0 || heights[0] <= 0 || css == NVJPEG_CSS_UNKNOWN) {
+        return false;
+      }
+      if (i == 0) {
+        first_css = css;
+      } else if (css != first_css) {
+        uniform_css = false;
+      }
+      img_w[i] = widths[0];
+      img_h[i] = heights[0];
+      if (img_w[i] > max_w) max_w = img_w[i];
+      if (img_h[i] > max_h) max_h = img_h[i];
+
+      size_t nbytes = static_cast<size_t>(img_w[i]) * img_h[i] * 3;
+      uint8_t *gpu_ptr = gpu_buffers_[i]->gpu(nbytes);
+      std::memset(&nv_out[i], 0, sizeof(nvjpegImage_t));
+      nv_out[i].channel[0] = gpu_ptr;
+      nv_out[i].pitch[0] = static_cast<size_t>(img_w[i]) * 3;
+    }
+
+    if (initialized_batch_ != batch_size) {
+      if (nvjpegDecodeBatchedInitialize(handle_, state_, batch_size, batch_size,
+                                        NVJPEG_OUTPUT_BGRI) != NVJPEG_STATUS_SUCCESS) {
+        initialized_batch_ = 0;
+        return false;
+      }
+      initialized_batch_ = batch_size;
+      prealloc_w_ = 0;
+      prealloc_h_ = 0;
+      prealloc_css_ = NVJPEG_CSS_UNKNOWN;
+    }
+
+    if (uniform_css &&
+        (max_w > prealloc_w_ || max_h > prealloc_h_ || first_css != prealloc_css_)) {
+      nvjpegDecodeBatchedPreAllocate(handle_, state_, batch_size, max_w, max_h, first_css,
+                                     NVJPEG_OUTPUT_BGRI);
+      prealloc_w_ = max_w;
+      prealloc_h_ = max_h;
+      prealloc_css_ = first_css;
+    }
+
+    cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
+    if (nvjpegDecodeBatched(handle_, state_, bitstreams.data(), lengths.data(), nv_out.data(),
+                            cuda_stream) != NVJPEG_STATUS_SUCCESS) {
+      initialized_batch_ = 0;
+      return false;
+    }
+    if (cudaStreamSynchronize(cuda_stream) != cudaSuccess) {
+      initialized_batch_ = 0;
+      return false;
+    }
+
+    out_images.resize(batch_size);
+    for (int i = 0; i < batch_size; ++i) {
+      out_images[i].gpu_bgr = nv_out[i].channel[0];
+      out_images[i].width = img_w[i];
+      out_images[i].height = img_h[i];
+    }
+    return true;
+  }
+
+ private:
+  nvjpegHandle_t handle_ = nullptr;
+  nvjpegJpegState_t state_ = nullptr;
+  std::vector<std::unique_ptr<trt::Memory<uint8_t>>> gpu_buffers_;
+  int initialized_batch_ = 0;
+  int prealloc_w_ = 0;
+  int prealloc_h_ = 0;
+  nvjpegChromaSubsampling_t prealloc_css_ = NVJPEG_CSS_UNKNOWN;
+  bool valid_ = false;
+};
+
+class GpuGridRendererImpl : public IGpuGridRenderer {
+ public:
+  bool render_bgr_grid(const std::vector<Image> &gpu_images,
+                       const std::vector<GridMaskOverlay> &masks, int grid_cols, int grid_rows,
+                       int tile_w, int tile_h, uint8_t *host_grid_bgr,
+                       void *stream = nullptr) override {
+    if (grid_cols <= 0 || grid_rows <= 0 || tile_w <= 0 || tile_h <= 0 || !host_grid_bgr) {
+      return false;
+    }
+    const int max_slots = grid_cols * grid_rows;
+    const int num_cams =
+        static_cast<int>(gpu_images.size()) < max_slots ? static_cast<int>(gpu_images.size()) : max_slots;
+    const int grid_w = grid_cols * tile_w;
+    const int grid_h = grid_rows * tile_h;
+    const size_t grid_bytes = static_cast<size_t>(grid_w) * grid_h * 3;
+    cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
+
+    uint8_t *d_grid = bgr_grid_buf_.gpu(grid_bytes);
+    uint8_t *h_pinned = bgr_grid_buf_.cpu(grid_bytes);
+    yoloCheckRuntime(cudaMemsetAsync(d_grid, 24, grid_bytes, cuda_stream));
+
+    dim3 block(16, 16);
+    dim3 tile_grid((tile_w + 15) / 16, (tile_h + 15) / 16);
+    for (int c = 0; c < num_cams; ++c) {
+      const auto &im = gpu_images[c];
+      if (!im.gpu_bgrptr || im.width <= 0 || im.height <= 0) continue;
+      int dst_x0 = (c % grid_cols) * tile_w;
+      int dst_y0 = (c / grid_cols) * tile_h;
+      yoloCheckKernel(downsample_bgr_to_grid_kernel<<<tile_grid, block, 0, cuda_stream>>>(
+          static_cast<const uint8_t *>(im.gpu_bgrptr), im.width, im.height, d_grid, grid_w, dst_x0,
+          dst_y0, tile_w, tile_h));
+    }
+
+    if (!masks.empty()) {
+      std::vector<int> cam_counts(max_slots, 0);
+      size_t total_mask_bytes = 0;
+      int valid_masks = 0;
+      for (size_t i = 0; i < masks.size(); ++i) {
+        const auto &m = masks[i];
+        if (m.cam_index < 0 || m.cam_index >= max_slots || !m.mask_data || m.mask_w <= 0 ||
+            m.mask_h <= 0 || m.src_w <= 0 || m.src_h <= 0 || m.roi_r <= m.roi_l ||
+            m.roi_b <= m.roi_t) {
+          continue;
+        }
+        ++cam_counts[m.cam_index];
+        ++valid_masks;
+        total_mask_bytes += static_cast<size_t>(m.mask_w) * m.mask_h;
+      }
+
+      if (valid_masks > 0 && total_mask_bytes > 0) {
+        int *h_offsets = cam_offsets_buf_.cpu(static_cast<size_t>(max_slots + 1));
+        int *d_offsets = cam_offsets_buf_.gpu(static_cast<size_t>(max_slots + 1));
+        std::vector<int> cam_cursor(max_slots, 0);
+        int running = 0;
+        for (int c = 0; c < max_slots; ++c) {
+          h_offsets[c] = running;
+          cam_cursor[c] = running;
+          running += cam_counts[c];
+        }
+        h_offsets[max_slots] = running;
+
+        GpuMaskDesc *h_descs = mask_descs_buf_.cpu(static_cast<size_t>(valid_masks));
+        GpuMaskDesc *d_descs = mask_descs_buf_.gpu(static_cast<size_t>(valid_masks));
+        uint8_t *h_mbytes = mask_bytes_buf_.cpu(total_mask_bytes);
+        uint8_t *d_mbytes = mask_bytes_buf_.gpu(total_mask_bytes);
+
+        size_t byte_cursor = 0;
+        for (size_t i = 0; i < masks.size(); ++i) {
+          const auto &m = masks[i];
+          if (m.cam_index < 0 || m.cam_index >= max_slots || !m.mask_data || m.mask_w <= 0 ||
+              m.mask_h <= 0 || m.src_w <= 0 || m.src_h <= 0 || m.roi_r <= m.roi_l ||
+              m.roi_b <= m.roi_t) {
+            continue;
+          }
+          float sx = static_cast<float>(tile_w) / static_cast<float>(m.src_w);
+          float sy = static_cast<float>(tile_h) / static_cast<float>(m.src_h);
+          float x1f = m.roi_l * sx;
+          float y1f = m.roi_t * sy;
+          float x2f = m.roi_r * sx;
+          float y2f = m.roi_b * sy;
+          float roi_wf = x2f - x1f;
+          float roi_hf = y2f - y1f;
+
+          int slot_idx = cam_cursor[m.cam_index]++;
+          GpuMaskDesc &desc = h_descs[slot_idx];
+          int ix1 = static_cast<int>(floorf(x1f));
+          int iy1 = static_cast<int>(floorf(y1f));
+          int ix2 = static_cast<int>(ceilf(x2f));
+          int iy2 = static_cast<int>(ceilf(y2f));
+          desc.tile_x1 = ix1 < 0 ? 0 : (ix1 > tile_w ? tile_w : ix1);
+          desc.tile_y1 = iy1 < 0 ? 0 : (iy1 > tile_h ? tile_h : iy1);
+          desc.tile_x2 = ix2 < 0 ? 0 : (ix2 > tile_w ? tile_w : ix2);
+          desc.tile_y2 = iy2 < 0 ? 0 : (iy2 > tile_h ? tile_h : iy2);
+          desc.tile_x1_f = x1f;
+          desc.tile_y1_f = y1f;
+          desc.inv_roi_w_f = roi_wf > 1e-6f ? (1.0f / roi_wf) : 0.0f;
+          desc.inv_roi_h_f = roi_hf > 1e-6f ? (1.0f / roi_hf) : 0.0f;
+          desc.mask_w = m.mask_w;
+          desc.mask_h = m.mask_h;
+          desc.byte_offset = byte_cursor;
+          desc.b = m.b;
+          desc.g = m.g;
+          desc.r = m.r;
+          desc.threshold_u8 = m.threshold_u8;
+          desc.alpha_u8 = static_cast<int>(m.alpha_u8);
+
+          size_t mlen = static_cast<size_t>(m.mask_w) * m.mask_h;
+          std::memcpy(h_mbytes + byte_cursor, m.mask_data, mlen);
+          byte_cursor += mlen;
+        }
+
+        yoloCheckRuntime(cudaMemcpyAsync(d_offsets, h_offsets,
+                                         static_cast<size_t>(max_slots + 1) * sizeof(int),
+                                         cudaMemcpyHostToDevice, cuda_stream));
+        yoloCheckRuntime(cudaMemcpyAsync(d_descs, h_descs,
+                                         static_cast<size_t>(valid_masks) * sizeof(GpuMaskDesc),
+                                         cudaMemcpyHostToDevice, cuda_stream));
+        yoloCheckRuntime(cudaMemcpyAsync(d_mbytes, h_mbytes, total_mask_bytes,
+                                         cudaMemcpyHostToDevice, cuda_stream));
+
+        dim3 mask_grid((tile_w + 15) / 16, (tile_h + 15) / 16, max_slots);
+        yoloCheckKernel(blend_grid_masks_kernel<<<mask_grid, block, 0, cuda_stream>>>(
+            d_grid, grid_cols, grid_w, tile_w, tile_h, d_offsets, d_descs, d_mbytes));
+      }
+    }
+
+    yoloCheckRuntime(
+        cudaMemcpyAsync(h_pinned, d_grid, grid_bytes, cudaMemcpyDeviceToHost, cuda_stream));
+    yoloCheckRuntime(cudaStreamSynchronize(cuda_stream));
+    std::memcpy(host_grid_bgr, h_pinned, grid_bytes);
+    return true;
+  }
+
+  bool render_depth_grid(const std::vector<const float *> &gpu_depths,
+                         const std::vector<int> &src_widths, const std::vector<int> &src_heights,
+                         float depth_min, float depth_max, int grid_cols, int grid_rows, int tile_w,
+                         int tile_h, uint8_t *host_grid_bgr, void *stream = nullptr) override {
+    if (grid_cols <= 0 || grid_rows <= 0 || tile_w <= 0 || tile_h <= 0 || !host_grid_bgr) {
+      return false;
+    }
+    if (gpu_depths.size() != src_widths.size() || gpu_depths.size() != src_heights.size()) {
+      return false;
+    }
+    const int max_slots = grid_cols * grid_rows;
+    const int num_cams =
+        static_cast<int>(gpu_depths.size()) < max_slots ? static_cast<int>(gpu_depths.size()) : max_slots;
+    const int grid_w = grid_cols * tile_w;
+    const int grid_h = grid_rows * tile_h;
+    const size_t grid_bytes = static_cast<size_t>(grid_w) * grid_h * 3;
+    const size_t tile_pixels = static_cast<size_t>(tile_w) * tile_h;
+    cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
+
+    float *d_tiles = depth_tiles_buf_.gpu(static_cast<size_t>(max_slots) * tile_pixels);
+    int *h_mm = depth_minmax_buf_.cpu(static_cast<size_t>(max_slots) * 2);
+    int *d_mm = depth_minmax_buf_.gpu(static_cast<size_t>(max_slots) * 2);
+    uint8_t *h_valid = depth_valid_buf_.cpu(static_cast<size_t>(max_slots));
+    uint8_t *d_valid = depth_valid_buf_.gpu(static_cast<size_t>(max_slots));
+    uint8_t *d_grid = depth_grid_buf_.gpu(grid_bytes);
+    uint8_t *h_pinned = depth_grid_buf_.cpu(grid_bytes);
+
+    for (int c = 0; c < max_slots; ++c) {
+      h_mm[c] = INT_MAX;
+      h_mm[max_slots + c] = INT_MIN;
+      h_valid[c] = (c < num_cams && gpu_depths[c] != nullptr && src_widths[c] > 0 &&
+                    src_heights[c] > 0)
+                       ? 1
+                       : 0;
+    }
+    yoloCheckRuntime(cudaMemcpyAsync(d_mm, h_mm, static_cast<size_t>(max_slots) * 2 * sizeof(int),
+                                     cudaMemcpyHostToDevice, cuda_stream));
+    yoloCheckRuntime(cudaMemcpyAsync(d_valid, h_valid, static_cast<size_t>(max_slots),
+                                     cudaMemcpyHostToDevice, cuda_stream));
+    yoloCheckRuntime(cudaMemsetAsync(d_grid, 24, grid_bytes, cuda_stream));
+
+    dim3 block(16, 16);
+    dim3 tile_grid((tile_w + 15) / 16, (tile_h + 15) / 16);
+    for (int c = 0; c < num_cams; ++c) {
+      if (!h_valid[c]) continue;
+      yoloCheckKernel(downsample_depth_and_minmax_kernel<<<tile_grid, block, 0, cuda_stream>>>(
+          gpu_depths[c], src_widths[c], src_heights[c], d_tiles + static_cast<size_t>(c) * tile_pixels,
+          tile_w, tile_h, d_mm + c, d_mm + max_slots + c));
+    }
+
+    dim3 color_grid((tile_w + 15) / 16, (tile_h + 15) / 16, max_slots);
+    yoloCheckKernel(depth_tiles_to_turbo_grid_kernel<<<color_grid, block, 0, cuda_stream>>>(
+        d_tiles, d_mm, d_mm + max_slots, d_valid, depth_min, depth_max, d_grid, grid_cols, grid_w,
+        tile_w, tile_h));
+
+    yoloCheckRuntime(
+        cudaMemcpyAsync(h_pinned, d_grid, grid_bytes, cudaMemcpyDeviceToHost, cuda_stream));
+    yoloCheckRuntime(cudaStreamSynchronize(cuda_stream));
+    std::memcpy(host_grid_bgr, h_pinned, grid_bytes);
+    return true;
+  }
+
+ private:
+  trt::Memory<uint8_t> bgr_grid_buf_;
+  trt::Memory<uint8_t> depth_grid_buf_;
+  trt::Memory<float> depth_tiles_buf_;
+  trt::Memory<int> depth_minmax_buf_;
+  trt::Memory<uint8_t> depth_valid_buf_;
+  trt::Memory<int> cam_offsets_buf_;
+  trt::Memory<GpuMaskDesc> mask_descs_buf_;
+  trt::Memory<uint8_t> mask_bytes_buf_;
+};
+
+}  // namespace
+
+std::shared_ptr<IGpuJpegDecoder> create_gpu_jpeg_decoder(int max_batch) {
+  auto dec = std::make_shared<GpuJpegDecoderImpl>(max_batch);
+  return dec->is_valid() ? dec : nullptr;
+}
+
+std::shared_ptr<IGpuGridRenderer> create_gpu_grid_renderer() {
+  return std::make_shared<GpuGridRendererImpl>();
 }
 
 }  // namespace yolo

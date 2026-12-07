@@ -19,13 +19,15 @@
   - **姿态估计 (Pose)**：`YOLOv8-Pose`、`YOLOv11-Pose`、`YOLO26-Pose`
   - **旋转目标框 (OBB)**：`YOLOv8-OBB`、`YOLOv11-OBB`、`YOLO26-OBB`
   - **深度估计 (Depth)**：`YOLO26-Depth`（米制单目深度）
-- **全流程 CUDA 加速预处理与后处理（[`src/yolo.cu`](src/yolo.cu)）**：
+- **全流程 CUDA 加速（[`src/yolo.cu`](src/yolo.cu)）**：
+  - **`nvJPEG` GPU 6 路批量解码**：通过 `yolo::create_gpu_jpeg_decoder()` 将 6 路压缩 JPEG 直接解码到显存 BGR8（支持非 JPEG 自动回退 CPU），免除 CPU 解码与 H2D 上传。
   - **单核融合预处理**：Letterbox 仿射变换 + 双线性插值 + BGR→RGB + 归一化 + HWC→CHW 融合在单一 GPU Kernel 内完成。
-  - **多模型共享显存输入**：通过 `yolo::Image::from_gpu(...)` 让 6 路原图仅执行 **1 次** H2D 上传，N 个并发模型直接复用同一份显存原图。
+  - **多模型共享显存输入**：通过 `yolo::Image::from_gpu(...)` 让 6 路原图仅执行 **1 次** 显存生成/上传，N 个并发模型直接复用同一份显存原图。
   - **输出布局自动识别**：原生未转置 `[B, C, N]` 与转置后 `[B, N, C]` 均零配置自动识别推理。
   - **Segment 双输出按张量秩自动绑定**：自动区分 3D `det` + 4D `proto`，屏蔽 TRT 8 与 TRT 10 输出绑定顺序相反的差异；GPU ROI 掩码解码大幅节省显存与算力。
   - **GPU 并行 NMS**：内置 AABB FastNMS 与无分支高斯协方差 ProbIoU 旋转 NMS。
-  - **Depth GPU 双线性反 Letterbox 还原**：裁除灰边并无畸变还原原始分辨率米制深度图（对比 PyTorch 参考均值误差 `< 0.01 m`）。
+  - **Depth GPU 双线性反 Letterbox 还原 & 懒拷贝**：裁除灰边并无畸变还原原始分辨率米制深度图（对比 PyTorch 参考均值误差 `< 0.01 m`）；支持 `ModelConfig::depth_host_copy = false` 将原始深度保留在显存，仅当订阅 `depth_raw` 时懒拷贝到 CPU。
+  - **GPU 6 路 3×2 拼图 / Segment 掩码混合 / Depth Turbo LUT 伪彩渲染**：通过 `yolo::create_gpu_grid_renderer()` 直接在 GPU 完成 6 路区域缩略拼图、Segment 掩码融合、每路深度 Min/Max 归一化与常量内存 Turbo LUT 着色，仅回传紧凑拼图（`960×810`）给 CPU 绘制细框/骨架/标签。
 - **多模型并发调度 & 分阶段计时**：
   - 每个模型槽位绑定独立线程安全的 `cpm::Instance`（[`src/cpm.hpp`](src/cpm.hpp)）与独立非阻塞 `cudaStream_t`。
   - 内置 4 点 CUDA Event 分阶段计时，不引入额外流同步，直接通过 `ITaskInfer::last_timing()` 获取 `preprocess_ms`、`infer_ms`、`postprocess_ms`、`total_ms`。
@@ -117,7 +119,7 @@ bool cg_active = infer->cuda_graph_active();         // 确认 CUDA Graph 已捕
 
 ## 编译说明
 
-- **核心推理库（零 ROS / 零 OpenCV 依赖）**：仅需编译 `src/infer.cu` + `src/yolo.cu`（依赖 C++17、CUDA 11.6+/12.x、TensorRT 8.6+/10.x）。
+- **核心推理库（零 ROS / 零 OpenCV 依赖）**：仅需编译 `src/infer.cu` + `src/yolo.cu`（依赖 C++17、CUDA 11.6+/12.x 含 `libnvjpeg`、TensorRT 8.6+/10.x）。
 - **ROS 1 节点**：编译 `src/detect.cpp` 并链接核心库、OpenCV 4 与 ROS 1（`roscpp`、`cv_bridge`、`sensor_msgs`、`image_transport`、`message_filters`）。
 - **版本编译宏**：编译时需传入与所链接头文件一致的 `YOLO_CUDA_VERSION_MAJOR` 与 `YOLO_TENSORRT_VERSION_MAJOR` 宏（在 `src/infer.cu` 中通过 `static_assert` 校验防错配）。
 - **CUDA 11.6 + GCC 11 注意事项**：请勿在 `.cu` 文件及其包含的头文件中引入 `<future>`、`<functional>`、`<algorithm>` 或 `cpm.hpp`。
