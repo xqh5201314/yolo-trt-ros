@@ -38,16 +38,18 @@
 
 ---
 
-## 目录结构（极简 6 文件）
+## 目录结构（极简 6 文件源码 + 性能文档）
 
 ```text
-src/
-├── infer.hpp      # TensorRT 8/10 统一推理接口（含 forward_direct）、Memory<T> 增长缓存、Timer 与 CUDA Graph 控制
-├── infer.cu       # TensorRT 8/10 实现 + Plan-A CUDA Graph 捕获/缓存/回放与自动回退
-├── cpm.hpp        # 线程安全生产者-消费者异步合批框架
-├── yolo.hpp       # 唯一公开头文件（5 任务统一 API、FP16/FP32 输入探测、共享预处理、GPU 解码与拼图接口）
-├── yolo.cu        # 全套 CUDA 算子（6 通道 nvJPEG、FP16/FP32 融合 Letterbox、整图 E2E CUDA Graph、NMS、批量掩码、3D Depth 还原、GPU 拼图/Turbo LUT）
-└── detect.cpp     # ROS 1 6 路环视主节点（三阶段三缓冲异步流水线 + 同尺寸共享预处理组 + 多模型 YAML 并发 + 按需可视化）
+├── docs/
+│   └── PERFORMANCE.md # 完整性能优化历程与每一步量化提升报告（Stage 0 → Stage 5）
+└── src/
+    ├── infer.hpp      # TensorRT 8/10 统一推理接口（含 forward_direct）、Memory<T> 增长缓存、Timer 与 CUDA Graph 控制
+    ├── infer.cu       # TensorRT 8/10 实现 + Plan-A CUDA Graph 捕获/缓存/回放与自动回退
+    ├── cpm.hpp        # 线程安全生产者-消费者异步合批框架
+    ├── yolo.hpp       # 唯一公开头文件（5 任务统一 API、FP16/FP32 输入探测、共享预处理、GPU 解码与拼图接口）
+    ├── yolo.cu        # 全套 CUDA 算子（6 通道 nvJPEG、FP16/FP32 融合 Letterbox、整图 E2E CUDA Graph、NMS、批量掩码、3D Depth 还原、GPU 拼图/Turbo LUT）
+    └── detect.cpp     # ROS 1 6 路环视主节点（三阶段三缓冲异步流水线 + 同尺寸共享预处理组 + 多模型 YAML 并发 + 按需可视化）
 ```
 
 ---
@@ -154,6 +156,8 @@ auto grid_ren = yolo::create_gpu_grid_renderer();
 ---
 
 ## 实机性能测试
+
+> 完整 6 阶段优化历程、每一步量化提速幅度、全矩阵 A/B 数据及 55W 功耗墙瓶颈分析请参阅 **[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md)**。
 
 测试硬件：**NVIDIA GeForce RTX 4060 Laptop GPU（55W TDP 功耗墙，Ada `sm_89`）**；所有引擎均为 **动态 Batch (`1..6`) FP16**；CUDA Event 分阶段计时，全部 10 个核心模型（含五大任务）在 TRT 8.6.1.6 与 TRT 10.10.0.31 上均达到 **100% 比特级一致**（`depth_mae = 0.000000 m`），启用 `FP16-IO` 后对比 `FP32-IO` 深度均值误差仅 **`0.00 ~ 0.01 m`**。
 
