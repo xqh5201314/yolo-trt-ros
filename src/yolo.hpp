@@ -115,6 +115,24 @@ class ITaskInfer {
   virtual FrameResult forward(const Image &image, void *stream = nullptr) = 0;
   virtual std::vector<FrameResult> forwards(const std::vector<Image> &images,
                                             void *stream = nullptr) = 0;
+
+  // Pipelined async batch API for zero-mid-sync single-stream multi-model execution:
+  //   1) enqueue_forwards() enqueues Pre + TRT + Post + D2H onto stream without syncing.
+  //   2) prepare_stage2()   (only when needs_stage2() is true, e.g., Segment mask decode)
+  //      waits on Stage-A's completion event and enqueues Stage-B GPU work without syncing.
+  //   3) collect_forwards() waits on this task's completion event and unpacks CPU results.
+  virtual bool enqueue_forwards(const std::vector<Image> &images, void *stream = nullptr) {
+    (void)images;
+    (void)stream;
+    return false;
+  }
+  virtual bool needs_stage2() const { return false; }
+  virtual void prepare_stage2(void *stream = nullptr) { (void)stream; }
+  virtual std::vector<FrameResult> collect_forwards(void *stream = nullptr) {
+    (void)stream;
+    return {};
+  }
+
   virtual InferTiming last_timing() const { return InferTiming{}; }
   virtual bool cuda_graph_active() const { return false; }
   virtual int input_width() const { return 0; }

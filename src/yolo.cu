@@ -676,10 +676,15 @@ class YoloTaskBase : public ITaskInfer {
   DecodeMode mode_ = DecodeMode::V26;
   int input_binding_index_ = -1;
   std::vector<int> output_binding_indices_;
+  std::vector<int> static_input_dims_;
   int network_input_width_ = 0;
   int network_input_height_ = 0;
   bool input_is_fp16_ = false;
   bool isdynamic_model_ = false;
+  int last_batch_size_ = -1;
+  bool pending_ok_ = false;
+  int pending_num_image_ = 0;
+  std::chrono::steady_clock::time_point pending_wall_start_;
 
   std::vector<std::shared_ptr<trt::Memory<unsigned char>>> preprocess_buffers_;
   std::vector<CachedAffineSlot> affine_caches_;
@@ -724,6 +729,13 @@ class YoloTaskBase : public ITaskInfer {
     return empty;
   }
 
+  virtual std::vector<FrameResult> forwards(const std::vector<Image> &images,
+                                            void *stream = nullptr) override {
+    if (!enqueue_forwards(images, stream)) return {};
+    if (needs_stage2()) prepare_stage2(stream);
+    return collect_forwards(stream);
+  }
+
  protected:
   void clear_e2e_graphs() {
     for (size_t i = 0; i < e2e_graph_cache_.size(); ++i) {
@@ -743,7 +755,7 @@ class YoloTaskBase : public ITaskInfer {
     if (!ev_start_) yoloCheckRuntime(cudaEventCreate(&ev_start_));
     if (!ev_pre_) yoloCheckRuntime(cudaEventCreate(&ev_pre_));
     if (!ev_infer_) yoloCheckRuntime(cudaEventCreate(&ev_infer_));
-    if (!ev_post_) yoloCheckRuntime(cudaEventCreate(&ev_post_));
+    if (!ev_post_) yoloCheckRuntime(cudaEventCreateWithFlags(&ev_post_, cudaEventBlockingSync));
 
     trt_ = trt::load(config.engine_file);
     if (trt_ == nullptr) return false;
@@ -781,13 +793,16 @@ class YoloTaskBase : public ITaskInfer {
       return false;
     }
     input_is_fp16_ = (in_dt == trt::DType::HALF);
+    static_input_dims_ = input_dim;
     network_input_height_ = input_dim[2];
     network_input_width_ = input_dim[3];
     isdynamic_model_ = trt_->has_dynamic_dim();
+    last_batch_size_ = -1;
     return true;
   }
 
-  bool begin_batch(const std::vector<Image> &images, int &infer_batch_size) {
+  bool begin_batch(const std::vector<Image> &images, int &infer_batch_size, bool &dims_changed) {
+    dims_changed = false;
     int num_image = static_cast<int>(images.size());
     if (num_image == 0) return false;
     for (int i = 0; i < num_image; ++i) {
@@ -798,17 +813,24 @@ class YoloTaskBase : public ITaskInfer {
       }
     }
 
-    auto input_dims = trt_->static_dims(input_binding_index_);
-    infer_batch_size = input_dims[0];
+    infer_batch_size = static_input_dims_[0];
     if (infer_batch_size != num_image) {
       if (isdynamic_model_) {
         infer_batch_size = num_image;
-        input_dims[0] = num_image;
-        if (!trt_->set_run_dims(input_binding_index_, input_dims)) return false;
+        if (last_batch_size_ != num_image) {
+          std::vector<int> input_dims = static_input_dims_;
+          input_dims[0] = num_image;
+          if (!trt_->set_run_dims(input_binding_index_, input_dims)) return false;
+          last_batch_size_ = num_image;
+          dims_changed = true;
+        }
       } else if (infer_batch_size < num_image) {
         INFO("Static shape model batch[%d] < num_image[%d].", infer_batch_size, num_image);
         return false;
       }
+    } else if (isdynamic_model_ && last_batch_size_ != num_image) {
+      last_batch_size_ = num_image;
+      dims_changed = true;
     }
 
     const size_t per_img_bytes =
@@ -1076,14 +1098,15 @@ class YoloTaskBase : public ITaskInfer {
     }
   }
 
-  void finalize_timing(const std::chrono::steady_clock::time_point &wall_start, float cpu_post_ms) {
+  void finalize_timing(const std::chrono::steady_clock::time_point &wall_start, float cpu_post_ms,
+                       float extra_gpu_post_ms = 0.0f) {
     float pre_ms = 0.0f, inf_ms = 0.0f, gpu_post_ms = 0.0f;
     yoloCheckRuntime(cudaEventElapsedTime(&pre_ms, ev_start_, ev_pre_));
     yoloCheckRuntime(cudaEventElapsedTime(&inf_ms, ev_pre_, ev_infer_));
     yoloCheckRuntime(cudaEventElapsedTime(&gpu_post_ms, ev_infer_, ev_post_));
     last_timing_.preprocess_ms = pre_ms;
     last_timing_.infer_ms = inf_ms;
-    last_timing_.postprocess_ms = gpu_post_ms + cpu_post_ms;
+    last_timing_.postprocess_ms = gpu_post_ms + extra_gpu_post_ms + cpu_post_ms;
     last_timing_.total_ms =
         std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - wall_start)
             .count();
@@ -1116,12 +1139,18 @@ class DetectTask : public YoloTaskBase {
     return update_dims(trt_->static_dims(output_binding_index_), !isdynamic_model_);
   }
 
-  virtual std::vector<FrameResult> forwards(const std::vector<Image> &images,
-                                            void *stream = nullptr) override {
-    auto wall_start = std::chrono::steady_clock::now();
+  virtual bool enqueue_forwards(const std::vector<Image> &images,
+                                void *stream = nullptr) override {
+    pending_ok_ = false;
+    pending_wall_start_ = std::chrono::steady_clock::now();
     int infer_batch_size = 0;
-    if (!begin_batch(images, infer_batch_size)) return {};
-    if (isdynamic_model_ && !update_dims(trt_->run_dims(output_binding_index_), true)) return {};
+    bool dims_changed = false;
+    if (!begin_batch(images, infer_batch_size, dims_changed)) return false;
+    if (isdynamic_model_ && dims_changed &&
+        !update_dims(trt_->run_dims(output_binding_index_), true)) {
+      last_batch_size_ = -1;
+      return false;
+    }
 
     int num_image = static_cast<int>(images.size());
     const size_t per_img = static_cast<size_t>(layout_.num_anchors) * layout_.channel_dim;
@@ -1152,12 +1181,23 @@ class DetectTask : public YoloTaskBase {
     cudaStream_t stream_ = static_cast<cudaStream_t>(stream);
     std::vector<AffineMatrix> affines;
     std::vector<void *> extra_ptrs = {output_boxarray_.gpu(), output_boxarray_.cpu()};
-    if (!run_e2e_gpu_stage(images, bindings, affines, post, extra_ptrs, false, stream_)) return {};
-    yoloCheckRuntime(cudaStreamSynchronize(stream_));
+    if (!run_e2e_gpu_stage(images, bindings, affines, post, extra_ptrs, false, stream_)) {
+      return false;
+    }
+    pending_num_image_ = num_image;
+    pending_ok_ = true;
+    return true;
+  }
+
+  virtual std::vector<FrameResult> collect_forwards(void *stream = nullptr) override {
+    (void)stream;
+    if (!pending_ok_) return {};
+    pending_ok_ = false;
+    yoloCheckRuntime(cudaEventSynchronize(ev_post_));
 
     auto cpu_start = std::chrono::steady_clock::now();
-    std::vector<FrameResult> results(num_image);
-    for (int ib = 0; ib < num_image; ++ib) {
+    std::vector<FrameResult> results(pending_num_image_);
+    for (int ib = 0; ib < pending_num_image_; ++ib) {
       results[ib].task = TaskType::Detect;
       const float *parray = output_boxarray_.cpu() + ib * kBoxArrayStride;
       int count = host_min(kMaxImageBoxes, static_cast<int>(*parray));
@@ -1178,19 +1218,43 @@ class DetectTask : public YoloTaskBase {
     float cpu_ms =
         std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - cpu_start)
             .count();
-    finalize_timing(wall_start, cpu_ms);
+    finalize_timing(pending_wall_start_, cpu_ms);
     return results;
   }
 };
 
 class SegmentTask : public YoloTaskBase {
  public:
+  struct MaskJob {
+    int ib, row_index, roi_l, roi_t, roi_r, roi_b, mw, mh;
+    size_t obj_idx, byte_offset;
+    float px1, py1, px2, py2;
+  };
+
   int det_binding_index_ = -1, proto_binding_index_ = -1;
   TensorLayoutInfo det_layout_;
   int proto_c_ = 0, proto_h_ = 0, proto_w_ = 0, num_classes_ = 0, coeff_offset_ = 0;
   trt::Memory<float> det_predict_, proto_predict_;
   trt::Memory<uint8_t> mask_buffer_;
   trt::Memory<GpuSegMaskJob> mask_jobs_buffer_;
+
+  cudaEvent_t ev_mask_start_ = nullptr;
+  cudaEvent_t ev_mask_done_ = nullptr;
+  size_t pending_per_det_ = 0;
+  size_t pending_per_proto_ = 0;
+  std::vector<int> pending_widths_;
+  std::vector<int> pending_heights_;
+  std::vector<AffineMatrix> pending_affines_;
+  std::vector<FrameResult> pending_results_;
+  std::vector<MaskJob> pending_mask_jobs_;
+  bool pending_stage2_prepared_ = false;
+  bool pending_has_mask_stage2_ = false;
+  float pending_stage2_cpu_ms_ = 0.0f;
+
+  virtual ~SegmentTask() {
+    if (ev_mask_start_) cudaEventDestroy(ev_mask_start_);
+    if (ev_mask_done_) cudaEventDestroy(ev_mask_done_);
+  }
 
   bool update_dims(const std::vector<int> &det_dims, const std::vector<int> &proto_dims,
                    bool require_positive) {
@@ -1213,6 +1277,10 @@ class SegmentTask : public YoloTaskBase {
 
   bool load(const ModelConfig &config) {
     if (!init_common(config, 2)) return false;
+    if (!ev_mask_start_) yoloCheckRuntime(cudaEventCreate(&ev_mask_start_));
+    if (!ev_mask_done_) {
+      yoloCheckRuntime(cudaEventCreateWithFlags(&ev_mask_done_, cudaEventBlockingSync));
+    }
     det_binding_index_ = proto_binding_index_ = -1;
     for (int idx : output_binding_indices_) {
       auto d = trt_->static_dims(idx);
@@ -1224,14 +1292,26 @@ class SegmentTask : public YoloTaskBase {
                        trt_->static_dims(proto_binding_index_), !isdynamic_model_);
   }
 
-  virtual std::vector<FrameResult> forwards(const std::vector<Image> &images,
-                                            void *stream = nullptr) override {
-    auto wall_start = std::chrono::steady_clock::now();
+  virtual bool needs_stage2() const override { return true; }
+
+  virtual bool enqueue_forwards(const std::vector<Image> &images,
+                                void *stream = nullptr) override {
+    pending_ok_ = false;
+    pending_stage2_prepared_ = false;
+    pending_has_mask_stage2_ = false;
+    pending_stage2_cpu_ms_ = 0.0f;
+    pending_results_.clear();
+    pending_mask_jobs_.clear();
+    pending_wall_start_ = std::chrono::steady_clock::now();
+
     int infer_batch_size = 0;
-    if (!begin_batch(images, infer_batch_size)) return {};
-    if (isdynamic_model_ && !update_dims(trt_->run_dims(det_binding_index_),
-                                         trt_->run_dims(proto_binding_index_), true)) {
-      return {};
+    bool dims_changed = false;
+    if (!begin_batch(images, infer_batch_size, dims_changed)) return false;
+    if (isdynamic_model_ && dims_changed &&
+        !update_dims(trt_->run_dims(det_binding_index_), trt_->run_dims(proto_binding_index_),
+                     true)) {
+      last_batch_size_ = -1;
+      return false;
     }
 
     int num_image = static_cast<int>(images.size());
@@ -1264,30 +1344,42 @@ class SegmentTask : public YoloTaskBase {
     stage_a.num_image = num_image;
 
     cudaStream_t stream_ = static_cast<cudaStream_t>(stream);
-    std::vector<AffineMatrix> affines;
     std::vector<void *> extra_ptrs = {output_boxarray_.gpu(), output_boxarray_.cpu()};
-    if (!run_e2e_gpu_stage(images, bindings, affines, stage_a, extra_ptrs, false, stream_)) {
-      return {};
+    if (!run_e2e_gpu_stage(images, bindings, pending_affines_, stage_a, extra_ptrs, false,
+                           stream_)) {
+      return false;
     }
-    yoloCheckRuntime(cudaStreamSynchronize(stream_));
 
-    struct MaskJob {
-      int ib, row_index, roi_l, roi_t, roi_r, roi_b, mw, mh;
-      size_t obj_idx, byte_offset;
-      float px1, py1, px2, py2;
-    };
+    pending_num_image_ = num_image;
+    pending_per_det_ = per_det;
+    pending_per_proto_ = per_proto;
+    pending_widths_.resize(num_image);
+    pending_heights_.resize(num_image);
+    for (int ib = 0; ib < num_image; ++ib) {
+      pending_widths_[ib] = images[ib].width;
+      pending_heights_[ib] = images[ib].height;
+    }
+    pending_ok_ = true;
+    return true;
+  }
 
+  virtual void prepare_stage2(void *stream = nullptr) override {
+    if (!pending_ok_ || pending_stage2_prepared_) return;
+    pending_stage2_prepared_ = true;
+    yoloCheckRuntime(cudaEventSynchronize(ev_post_));
+
+    auto cpu_start = std::chrono::steady_clock::now();
     const float sx_proto = static_cast<float>(proto_w_) / network_input_width_;
     const float sy_proto = static_cast<float>(proto_h_) / network_input_height_;
-    std::vector<FrameResult> results(num_image);
-    std::vector<MaskJob> mask_jobs;
+    pending_results_.assign(pending_num_image_, FrameResult{});
+    pending_mask_jobs_.clear();
     size_t total_mask_bytes = 0;
 
-    for (int ib = 0; ib < num_image; ++ib) {
-      results[ib].task = TaskType::Segment;
+    for (int ib = 0; ib < pending_num_image_; ++ib) {
+      pending_results_[ib].task = TaskType::Segment;
       const float *parray = output_boxarray_.cpu() + ib * kBoxArrayStride;
       int count = host_min(kMaxImageBoxes, static_cast<int>(*parray));
-      results[ib].objects.reserve(count);
+      pending_results_[ib].objects.reserve(count);
 
       for (int i = 0; i < count; ++i) {
         const float *pbox = parray + 1 + i * kNumBoxElement;
@@ -1301,60 +1393,88 @@ class SegmentTask : public YoloTaskBase {
         obj.class_label = static_cast<int>(pbox[5]);
         int row_index = static_cast<int>(pbox[7]);
 
-        int rx1 = host_max(0, host_min(images[ib].width - 1, static_cast<int>(std::floor(obj.left))));
-        int ry1 = host_max(0, host_min(images[ib].height - 1, static_cast<int>(std::floor(obj.top))));
-        int rx2 = host_max(0, host_min(images[ib].width, static_cast<int>(std::ceil(obj.right))));
-        int ry2 = host_max(0, host_min(images[ib].height, static_cast<int>(std::ceil(obj.bottom))));
-        size_t obj_idx = results[ib].objects.size();
-        results[ib].objects.emplace_back(std::move(obj));
+        int rx1 =
+            host_max(0, host_min(pending_widths_[ib] - 1, static_cast<int>(std::floor(obj.left))));
+        int ry1 =
+            host_max(0, host_min(pending_heights_[ib] - 1, static_cast<int>(std::floor(obj.top))));
+        int rx2 =
+            host_max(0, host_min(pending_widths_[ib], static_cast<int>(std::ceil(obj.right))));
+        int ry2 =
+            host_max(0, host_min(pending_heights_[ib], static_cast<int>(std::ceil(obj.bottom))));
+        size_t obj_idx = pending_results_[ib].objects.size();
+        pending_results_[ib].objects.emplace_back(std::move(obj));
 
         if (rx2 > rx1 && ry2 > ry1) {
           float nx1, ny1, nx2, ny2;
-          affine_project(affines[ib].i2d, static_cast<float>(rx1), static_cast<float>(ry1), &nx1,
-                         &ny1);
-          affine_project(affines[ib].i2d, static_cast<float>(rx2), static_cast<float>(ry2), &nx2,
-                         &ny2);
+          affine_project(pending_affines_[ib].i2d, static_cast<float>(rx1),
+                         static_cast<float>(ry1), &nx1, &ny1);
+          affine_project(pending_affines_[ib].i2d, static_cast<float>(rx2),
+                         static_cast<float>(ry2), &nx2, &ny2);
           float px1 = nx1 * sx_proto, py1 = ny1 * sy_proto, px2 = nx2 * sx_proto,
                 py2 = ny2 * sy_proto;
           int mw = host_max(1, host_min(proto_w_, static_cast<int>(std::lround(px2 - px1))));
           int mh = host_max(1, host_min(proto_h_, static_cast<int>(std::lround(py2 - py1))));
-          mask_jobs.push_back({ib, row_index, rx1, ry1, rx2, ry2, mw, mh, obj_idx,
-                               total_mask_bytes, px1, py1, px2, py2});
+          pending_mask_jobs_.push_back({ib, row_index, rx1, ry1, rx2, ry2, mw, mh, obj_idx,
+                                        total_mask_bytes, px1, py1, px2, py2});
           total_mask_bytes += static_cast<size_t>(mw) * mh;
         }
       }
     }
 
-    float cpu_ms = 0.0f;
-    if (!mask_jobs.empty() && total_mask_bytes > 0) {
-      const size_t num_jobs = mask_jobs.size();
+    if (!pending_mask_jobs_.empty() && total_mask_bytes > 0) {
+      cudaStream_t stream_ = static_cast<cudaStream_t>(stream);
+      const size_t num_jobs = pending_mask_jobs_.size();
       uint8_t *mask_gpu = mask_buffer_.gpu(total_mask_bytes);
       uint8_t *mask_cpu = mask_buffer_.cpu(total_mask_bytes);
       GpuSegMaskJob *jobs_cpu = mask_jobs_buffer_.cpu(num_jobs);
       GpuSegMaskJob *jobs_gpu = mask_jobs_buffer_.gpu(num_jobs);
       int max_mw = 1, max_mh = 1;
       for (size_t j = 0; j < num_jobs; ++j) {
-        const auto &job = mask_jobs[j];
-        jobs_cpu[j] = {job.ib, job.row_index, job.mw, job.mh,
-                       job.byte_offset, job.px1, job.py1, job.px2, job.py2};
+        const auto &job = pending_mask_jobs_[j];
+        jobs_cpu[j] = {job.ib,          job.row_index, job.mw,  job.mh,  job.byte_offset,
+                       job.px1,         job.py1,       job.px2, job.py2};
         if (job.mw > max_mw) max_mw = job.mw;
         if (job.mh > max_mh) max_mh = job.mh;
       }
+      pending_stage2_cpu_ms_ =
+          std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - cpu_start)
+              .count();
+
+      yoloCheckRuntime(cudaEventRecord(ev_mask_start_, stream_));
       yoloCheckRuntime(cudaMemcpyAsync(jobs_gpu, jobs_cpu, num_jobs * sizeof(GpuSegMaskJob),
                                        cudaMemcpyHostToDevice, stream_));
       dim3 mgrid((max_mw + 15) / 16, (max_mh + 15) / 16, static_cast<unsigned int>(num_jobs));
       dim3 mblock(16, 16);
       yoloCheckKernel(decode_batch_masks_kernel<<<mgrid, mblock, 0, stream_>>>(
-          det_predict_.gpu(), per_det, coeff_offset_, det_layout_.num_anchors,
-          det_layout_.channel_dim, det_layout_.channel_first, proto_predict_.gpu(), per_proto,
-          proto_c_, proto_h_, proto_w_, jobs_gpu, mask_gpu));
+          det_predict_.gpu(), pending_per_det_, coeff_offset_, det_layout_.num_anchors,
+          det_layout_.channel_dim, det_layout_.channel_first, proto_predict_.gpu(),
+          pending_per_proto_, proto_c_, proto_h_, proto_w_, jobs_gpu, mask_gpu));
       yoloCheckRuntime(
           cudaMemcpyAsync(mask_cpu, mask_gpu, total_mask_bytes, cudaMemcpyDeviceToHost, stream_));
-      yoloCheckRuntime(cudaEventRecord(ev_post_, stream_));
-      yoloCheckRuntime(cudaStreamSynchronize(stream_));
+      yoloCheckRuntime(cudaEventRecord(ev_mask_done_, stream_));
+      pending_has_mask_stage2_ = true;
+    } else {
+      pending_stage2_cpu_ms_ =
+          std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - cpu_start)
+              .count();
+      pending_has_mask_stage2_ = false;
+    }
+  }
+
+  virtual std::vector<FrameResult> collect_forwards(void *stream = nullptr) override {
+    if (!pending_ok_) return {};
+    if (!pending_stage2_prepared_) prepare_stage2(stream);
+    pending_ok_ = false;
+
+    float cpu_ms = pending_stage2_cpu_ms_;
+    float extra_gpu_post_ms = 0.0f;
+    if (pending_has_mask_stage2_) {
+      yoloCheckRuntime(cudaEventSynchronize(ev_mask_done_));
+      yoloCheckRuntime(cudaEventElapsedTime(&extra_gpu_post_ms, ev_mask_start_, ev_mask_done_));
 
       auto cpu_start = std::chrono::steady_clock::now();
-      for (const auto &job : mask_jobs) {
+      const uint8_t *mask_cpu = mask_buffer_.cpu();
+      for (const auto &job : pending_mask_jobs_) {
         auto mask = std::make_shared<MaskROI>();
         mask->left = job.roi_l;
         mask->top = job.roi_t;
@@ -1364,17 +1484,16 @@ class SegmentTask : public YoloTaskBase {
         mask->height = job.mh;
         size_t nbytes = static_cast<size_t>(job.mw) * job.mh;
         mask->data.assign(mask_cpu + job.byte_offset, mask_cpu + job.byte_offset + nbytes);
-        results[job.ib].objects[job.obj_idx].mask = std::move(mask);
+        pending_results_[job.ib].objects[job.obj_idx].mask = std::move(mask);
       }
-      cpu_ms =
+      cpu_ms +=
           std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - cpu_start)
               .count();
-    } else {
-      yoloCheckRuntime(cudaEventRecord(ev_post_, stream_));
-      yoloCheckRuntime(cudaEventSynchronize(ev_post_));
     }
-    finalize_timing(wall_start, cpu_ms);
-    return results;
+    finalize_timing(pending_wall_start_, cpu_ms, extra_gpu_post_ms);
+    std::vector<FrameResult> out = std::move(pending_results_);
+    pending_mask_jobs_.clear();
+    return out;
   }
 };
 
@@ -1384,6 +1503,7 @@ class PoseTask : public YoloTaskBase {
   TensorLayoutInfo layout_;
   int kpt_offset_ = 0, num_keypoints_ = 0;
   trt::Memory<float> predict_, output_keypoints_;
+  size_t pending_per_kpt_ = 0;
 
   bool update_dims(const std::vector<int> &dims, bool require_positive) {
     if (dims.size() != 3) return false;
@@ -1400,12 +1520,18 @@ class PoseTask : public YoloTaskBase {
     return update_dims(trt_->static_dims(output_binding_index_), !isdynamic_model_);
   }
 
-  virtual std::vector<FrameResult> forwards(const std::vector<Image> &images,
-                                            void *stream = nullptr) override {
-    auto wall_start = std::chrono::steady_clock::now();
+  virtual bool enqueue_forwards(const std::vector<Image> &images,
+                                void *stream = nullptr) override {
+    pending_ok_ = false;
+    pending_wall_start_ = std::chrono::steady_clock::now();
     int infer_batch_size = 0;
-    if (!begin_batch(images, infer_batch_size)) return {};
-    if (isdynamic_model_ && !update_dims(trt_->run_dims(output_binding_index_), true)) return {};
+    bool dims_changed = false;
+    if (!begin_batch(images, infer_batch_size, dims_changed)) return false;
+    if (isdynamic_model_ && dims_changed &&
+        !update_dims(trt_->run_dims(output_binding_index_), true)) {
+      last_batch_size_ = -1;
+      return false;
+    }
 
     int num_image = static_cast<int>(images.size());
     const size_t per_img = static_cast<size_t>(layout_.num_anchors) * layout_.channel_dim;
@@ -1455,15 +1581,27 @@ class PoseTask : public YoloTaskBase {
     std::vector<AffineMatrix> affines;
     std::vector<void *> extra_ptrs = {output_boxarray_.gpu(), output_boxarray_.cpu(),
                                       output_keypoints_.gpu(), output_keypoints_.cpu()};
-    if (!run_e2e_gpu_stage(images, bindings, affines, post, extra_ptrs, false, stream_)) return {};
-    yoloCheckRuntime(cudaStreamSynchronize(stream_));
+    if (!run_e2e_gpu_stage(images, bindings, affines, post, extra_ptrs, false, stream_)) {
+      return false;
+    }
+    pending_num_image_ = num_image;
+    pending_per_kpt_ = per_kpt;
+    pending_ok_ = true;
+    return true;
+  }
+
+  virtual std::vector<FrameResult> collect_forwards(void *stream = nullptr) override {
+    (void)stream;
+    if (!pending_ok_) return {};
+    pending_ok_ = false;
+    yoloCheckRuntime(cudaEventSynchronize(ev_post_));
 
     auto cpu_start = std::chrono::steady_clock::now();
-    std::vector<FrameResult> results(num_image);
-    for (int ib = 0; ib < num_image; ++ib) {
+    std::vector<FrameResult> results(pending_num_image_);
+    for (int ib = 0; ib < pending_num_image_; ++ib) {
       results[ib].task = TaskType::Pose;
       const float *parray = output_boxarray_.cpu() + ib * kBoxArrayStride;
-      const float *kpt_base = output_keypoints_.cpu() + ib * per_kpt;
+      const float *kpt_base = output_keypoints_.cpu() + ib * pending_per_kpt_;
       int count = host_min(kMaxImageBoxes, static_cast<int>(*parray));
       results[ib].objects.reserve(count);
       for (int i = 0; i < count; ++i) {
@@ -1487,7 +1625,7 @@ class PoseTask : public YoloTaskBase {
     float cpu_ms =
         std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - cpu_start)
             .count();
-    finalize_timing(wall_start, cpu_ms);
+    finalize_timing(pending_wall_start_, cpu_ms);
     return results;
   }
 };
@@ -1514,12 +1652,18 @@ class ObbTask : public YoloTaskBase {
     return update_dims(trt_->static_dims(output_binding_index_), !isdynamic_model_);
   }
 
-  virtual std::vector<FrameResult> forwards(const std::vector<Image> &images,
-                                            void *stream = nullptr) override {
-    auto wall_start = std::chrono::steady_clock::now();
+  virtual bool enqueue_forwards(const std::vector<Image> &images,
+                                void *stream = nullptr) override {
+    pending_ok_ = false;
+    pending_wall_start_ = std::chrono::steady_clock::now();
     int infer_batch_size = 0;
-    if (!begin_batch(images, infer_batch_size)) return {};
-    if (isdynamic_model_ && !update_dims(trt_->run_dims(output_binding_index_), true)) return {};
+    bool dims_changed = false;
+    if (!begin_batch(images, infer_batch_size, dims_changed)) return false;
+    if (isdynamic_model_ && dims_changed &&
+        !update_dims(trt_->run_dims(output_binding_index_), true)) {
+      last_batch_size_ = -1;
+      return false;
+    }
 
     int num_image = static_cast<int>(images.size());
     const size_t per_img = static_cast<size_t>(layout_.num_anchors) * layout_.channel_dim;
@@ -1573,12 +1717,23 @@ class ObbTask : public YoloTaskBase {
     cudaStream_t stream_ = static_cast<cudaStream_t>(stream);
     std::vector<AffineMatrix> affines;
     std::vector<void *> extra_ptrs = {output_boxarray_.gpu(), output_boxarray_.cpu()};
-    if (!run_e2e_gpu_stage(images, bindings, affines, post, extra_ptrs, false, stream_)) return {};
-    yoloCheckRuntime(cudaStreamSynchronize(stream_));
+    if (!run_e2e_gpu_stage(images, bindings, affines, post, extra_ptrs, false, stream_)) {
+      return false;
+    }
+    pending_num_image_ = num_image;
+    pending_ok_ = true;
+    return true;
+  }
+
+  virtual std::vector<FrameResult> collect_forwards(void *stream = nullptr) override {
+    (void)stream;
+    if (!pending_ok_) return {};
+    pending_ok_ = false;
+    yoloCheckRuntime(cudaEventSynchronize(ev_post_));
 
     auto cpu_start = std::chrono::steady_clock::now();
-    std::vector<FrameResult> results(num_image);
-    for (int ib = 0; ib < num_image; ++ib) {
+    std::vector<FrameResult> results(pending_num_image_);
+    for (int ib = 0; ib < pending_num_image_; ++ib) {
       results[ib].task = TaskType::OBB;
       const float *parray = output_boxarray_.cpu() + ib * kBoxArrayStride;
       int count = host_min(kMaxImageBoxes, static_cast<int>(*parray));
@@ -1607,7 +1762,7 @@ class ObbTask : public YoloTaskBase {
     float cpu_ms =
         std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - cpu_start)
             .count();
-    finalize_timing(wall_start, cpu_ms);
+    finalize_timing(pending_wall_start_, cpu_ms);
     return results;
   }
 };
@@ -1617,6 +1772,9 @@ class DepthTask : public YoloTaskBase {
   int output_binding_index_ = -1;
   int depth_h_ = 0, depth_w_ = 0;
   trt::Memory<float> depth_predict_, output_depth_;
+  std::vector<int> pending_widths_;
+  std::vector<int> pending_heights_;
+  std::vector<size_t> pending_out_offsets_;
 
   bool update_dims(const std::vector<int> &dims, bool require_positive) {
     if (dims.size() != 4 || (dims[1] != 1 && dims[1] != -1)) return false;
@@ -1632,21 +1790,31 @@ class DepthTask : public YoloTaskBase {
     return update_dims(trt_->static_dims(output_binding_index_), !isdynamic_model_);
   }
 
-  virtual std::vector<FrameResult> forwards(const std::vector<Image> &images,
-                                            void *stream = nullptr) override {
-    auto wall_start = std::chrono::steady_clock::now();
+  virtual bool enqueue_forwards(const std::vector<Image> &images,
+                                void *stream = nullptr) override {
+    pending_ok_ = false;
+    pending_wall_start_ = std::chrono::steady_clock::now();
     int infer_batch_size = 0;
-    if (!begin_batch(images, infer_batch_size)) return {};
-    if (isdynamic_model_ && !update_dims(trt_->run_dims(output_binding_index_), true)) return {};
+    bool dims_changed = false;
+    if (!begin_batch(images, infer_batch_size, dims_changed)) return false;
+    if (isdynamic_model_ && dims_changed &&
+        !update_dims(trt_->run_dims(output_binding_index_), true)) {
+      last_batch_size_ = -1;
+      return false;
+    }
 
     int num_image = static_cast<int>(images.size());
     const size_t per_pred = static_cast<size_t>(depth_h_) * depth_w_;
     depth_predict_.gpu(static_cast<size_t>(infer_batch_size) * per_pred);
 
-    std::vector<size_t> out_offsets(num_image);
+    pending_out_offsets_.resize(num_image);
+    pending_widths_.resize(num_image);
+    pending_heights_.resize(num_image);
     size_t total_floats = 0;
     for (int ib = 0; ib < num_image; ++ib) {
-      out_offsets[ib] = total_floats;
+      pending_out_offsets_[ib] = total_floats;
+      pending_widths_[ib] = images[ib].width;
+      pending_heights_[ib] = images[ib].height;
       total_floats += static_cast<size_t>(images[ib].width) * images[ib].height;
     }
     output_depth_.gpu(total_floats);
@@ -1700,7 +1868,7 @@ class DepthTask : public YoloTaskBase {
     post.self = this;
     post.images = &images;
     post.affines = &affines;
-    post.out_offsets = &out_offsets;
+    post.out_offsets = &pending_out_offsets_;
     post.per_pred = per_pred;
     post.total_floats = total_floats;
     post.num_image = num_image;
@@ -1709,20 +1877,29 @@ class DepthTask : public YoloTaskBase {
     if (config_.depth_host_copy) extra_ptrs.push_back(output_depth_.cpu());
     if (!run_e2e_gpu_stage(images, bindings, affines, post, extra_ptrs, config_.depth_host_copy,
                            stream_)) {
-      return {};
+      return false;
     }
-    yoloCheckRuntime(cudaStreamSynchronize(stream_));
+    pending_num_image_ = num_image;
+    pending_ok_ = true;
+    return true;
+  }
+
+  virtual std::vector<FrameResult> collect_forwards(void *stream = nullptr) override {
+    (void)stream;
+    if (!pending_ok_) return {};
+    pending_ok_ = false;
+    yoloCheckRuntime(cudaEventSynchronize(ev_post_));
 
     auto cpu_start = std::chrono::steady_clock::now();
-    std::vector<FrameResult> results(num_image);
-    for (int ib = 0; ib < num_image; ++ib) {
+    std::vector<FrameResult> results(pending_num_image_);
+    for (int ib = 0; ib < pending_num_image_; ++ib) {
       results[ib].task = TaskType::Depth;
       auto depth = std::make_shared<DepthResult>();
-      depth->width = images[ib].width;
-      depth->height = images[ib].height;
-      depth->gpu_data = output_depth_.gpu() + out_offsets[ib];
+      depth->width = pending_widths_[ib];
+      depth->height = pending_heights_[ib];
+      depth->gpu_data = output_depth_.gpu() + pending_out_offsets_[ib];
       if (config_.depth_host_copy) {
-        const float *src = output_depth_.cpu() + out_offsets[ib];
+        const float *src = output_depth_.cpu() + pending_out_offsets_[ib];
         depth->data.assign(src, src + static_cast<size_t>(depth->width) * depth->height);
       }
       results[ib].depth = std::move(depth);
@@ -1730,7 +1907,7 @@ class DepthTask : public YoloTaskBase {
     float cpu_ms =
         std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - cpu_start)
             .count();
-    finalize_timing(wall_start, cpu_ms);
+    finalize_timing(pending_wall_start_, cpu_ms);
     return results;
   }
 };

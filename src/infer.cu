@@ -344,6 +344,9 @@ class InferImpl : public Infer {
   shared_ptr<__native_engine_context> context_;
   unordered_map<string, int> binding_name_to_index_;
   vector<string> tensor_names_;
+  vector<bool> cached_is_input_;
+  vector<vector<int>> cached_static_dims_;
+  vector<vector<int>> cached_run_dims_;
 
   bool use_cuda_graph_ = false;
   bool graph_unsupported_ = false;
@@ -393,15 +396,15 @@ class InferImpl : public Infer {
   std::vector<int> collect_input_dims() const {
     std::vector<int> key;
     for (int i = 0; i < static_cast<int>(tensor_names_.size()); ++i) {
-#if NV_TENSORRT_MAJOR >= 10
-      bool inp = context_->engine_->getTensorIOMode(tensor_name(i)) == TensorIOMode::kINPUT;
-#else
-      bool inp = context_->engine_->bindingIsInput(i);
-#endif
-      if (!inp) continue;
-      Dims d = context_dims(i);
-      key.push_back(d.nbDims);
-      for (int j = 0; j < d.nbDims; ++j) key.push_back(static_cast<int>(d.d[j]));
+      if (!cached_is_input_[i]) continue;
+      if (!cached_run_dims_[i].empty()) {
+        key.push_back(static_cast<int>(cached_run_dims_[i].size()));
+        for (int v : cached_run_dims_[i]) key.push_back(v);
+      } else {
+        Dims d = context_dims(i);
+        key.push_back(d.nbDims);
+        for (int j = 0; j < d.nbDims; ++j) key.push_back(static_cast<int>(d.d[j]));
+      }
     }
     return key;
   }
@@ -514,7 +517,13 @@ class InferImpl : public Infer {
 
     binding_name_to_index_.clear();
     tensor_names_.clear();
+    cached_is_input_.clear();
+    cached_static_dims_.clear();
+    cached_run_dims_.clear();
     tensor_names_.reserve(nbBindings);
+    cached_is_input_.reserve(nbBindings);
+    cached_static_dims_.reserve(nbBindings);
+    cached_run_dims_.resize(nbBindings);
     for (int i = 0; i < nbBindings; ++i) {
 #if NV_TENSORRT_MAJOR >= 10
       const char *bindingName = engine->getIOTensorName(i);
@@ -524,6 +533,13 @@ class InferImpl : public Infer {
       Assertf(bindingName != nullptr, "Invalid TensorRT I/O tensor index: %d", i);
       tensor_names_.emplace_back(bindingName);
       binding_name_to_index_[bindingName] = i;
+#if NV_TENSORRT_MAJOR >= 10
+      bool inp = engine->getTensorIOMode(bindingName) == TensorIOMode::kINPUT;
+#else
+      bool inp = engine->bindingIsInput(i);
+#endif
+      cached_is_input_.push_back(inp);
+      cached_static_dims_.push_back(dims_to_vector(engine_dims(i)));
     }
   }
 
@@ -644,7 +660,23 @@ class InferImpl : public Infer {
   }
 
   virtual std::vector<int> run_dims(int ibinding) override {
-    return dims_to_vector(context_dims(ibinding));
+    Assertf(ibinding >= 0 && ibinding < static_cast<int>(cached_run_dims_.size()),
+            "Invalid TensorRT I/O tensor index: %d", ibinding);
+    if (!cached_run_dims_[ibinding].empty()) {
+      return cached_run_dims_[ibinding];
+    }
+    auto dims = dims_to_vector(context_dims(ibinding));
+    bool all_non_neg = !dims.empty();
+    for (size_t i = 0; i < dims.size(); ++i) {
+      if (dims[i] < 0) {
+        all_non_neg = false;
+        break;
+      }
+    }
+    if (all_non_neg) {
+      cached_run_dims_[ibinding] = dims;
+    }
+    return dims;
   }
 
   virtual std::vector<int> static_dims(const std::string &name) override {
@@ -652,18 +684,17 @@ class InferImpl : public Infer {
   }
 
   virtual std::vector<int> static_dims(int ibinding) override {
-    return dims_to_vector(engine_dims(ibinding));
+    Assertf(ibinding >= 0 && ibinding < static_cast<int>(cached_static_dims_.size()),
+            "Invalid TensorRT I/O tensor index: %d", ibinding);
+    return cached_static_dims_[ibinding];
   }
 
   virtual int num_bindings() override { return static_cast<int>(tensor_names_.size()); }
 
   virtual bool is_input(int ibinding) override {
-#if NV_TENSORRT_MAJOR >= 10
-    return this->context_->engine_->getTensorIOMode(tensor_name(ibinding)) ==
-           TensorIOMode::kINPUT;
-#else
-    return this->context_->engine_->bindingIsInput(ibinding);
-#endif
+    Assertf(ibinding >= 0 && ibinding < static_cast<int>(cached_is_input_.size()),
+            "Invalid TensorRT I/O tensor index: %d", ibinding);
+    return cached_is_input_[ibinding];
   }
 
   virtual bool set_run_dims(const std::string &name, const std::vector<int> &dims) override {
@@ -671,17 +702,30 @@ class InferImpl : public Infer {
   }
 
   virtual bool set_run_dims(int ibinding, const std::vector<int> &dims) override {
-    Dims d{};
-    if (!vector_to_dims(dims, d)) return false;
+    if (ibinding < 0 || ibinding >= static_cast<int>(tensor_names_.size())) return false;
 #if NV_TENSORRT_MAJOR >= 10
-    if (!is_input(ibinding)) {
+    if (!cached_is_input_[ibinding]) {
       INFO("TensorRT shape can only be set for an input tensor: %s", tensor_name(ibinding));
       return false;
     }
-    return this->context_->context_->setInputShape(tensor_name(ibinding), d);
-#else
-    return this->context_->context_->setBindingDimensions(ibinding, d);
 #endif
+    if (cached_run_dims_[ibinding] == dims) {
+      return true;
+    }
+    Dims d{};
+    if (!vector_to_dims(dims, d)) return false;
+#if NV_TENSORRT_MAJOR >= 10
+    bool ok = this->context_->context_->setInputShape(tensor_name(ibinding), d);
+#else
+    bool ok = this->context_->context_->setBindingDimensions(ibinding, d);
+#endif
+    if (ok) {
+      cached_run_dims_[ibinding] = dims;
+      for (size_t j = 0; j < cached_run_dims_.size(); ++j) {
+        if (!cached_is_input_[j]) cached_run_dims_[j].clear();
+      }
+    }
+    return ok;
   }
 
   virtual int numel(const std::string &name) override { return numel(index(name)); }

@@ -436,12 +436,14 @@ struct ModelSlot {
   int input_h = 0;
   bool input_fp16 = false;
   int shared_group_idx = -1;
+  std::shared_ptr<yolo::ITaskInfer> direct_infer;  // Used in serial_gpu_execution mode
   cpm::Instance<yolo::FrameResult, yolo::Image, yolo::ITaskInfer> cpm;
   std::vector<ros::Publisher> vis_pubs;
   std::vector<ros::Publisher> depth_raw_pubs;
 
   ~ModelSlot() {
     cpm.stop();
+    direct_infer.reset();
     if (stream != nullptr) {
       cudaStreamDestroy(stream);
       stream = nullptr;
@@ -742,17 +744,27 @@ struct VisPacket {
 class YoloDetectNode {
  public:
   YoloDetectNode(const std::vector<ModelSlotConfig> &slot_configs, bool save_output,
-                 bool combine_overlay, bool use_nvjpeg = true)
+                 bool combine_overlay, bool use_nvjpeg = true, bool serial_gpu_execution = true)
       : nh_(),
         it_(nh_),
         save_output_(save_output),
         combine_overlay_(combine_overlay),
-        single_model_mode_(slot_configs.size() == 1) {
+        single_model_mode_(slot_configs.size() == 1),
+        serial_gpu_execution_(serial_gpu_execution) {
     if (slot_configs.empty()) {
       ROS_ERROR("No models configured.");
       ros::shutdown();
       return;
     }
+
+    // Use blocking sync so model worker threads sleep instead of busy-spinning
+    // CPU cores inside cudaStreamSynchronize while waiting on GPU.
+    cudaError_t err_flags = cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync);
+    const bool blocking_sync_ok = (err_flags == cudaSuccess);
+    if (err_flags != cudaSuccess && err_flags != cudaErrorSetOnActiveProcess) {
+      ROS_WARN("cudaSetDeviceFlags(BlockingSync) failed: %s", cudaGetErrorString(err_flags));
+    }
+    (void)cudaGetLastError();
 
     int least_prio = 0, greatest_prio = 0;
     cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio);
@@ -762,10 +774,14 @@ class YoloDetectNode {
         cudaStreamCreateWithPriority(&vis_stream_, cudaStreamNonBlocking, greatest_prio);
     cudaError_t err_pre =
         cudaStreamCreateWithPriority(&preproc_stream_, cudaStreamNonBlocking, greatest_prio);
-    if (err_up != cudaSuccess || err_vis != cudaSuccess || err_pre != cudaSuccess) {
-      ROS_ERROR("Failed to create CUDA streams: upload=%s, vis=%s, preproc=%s",
+    cudaError_t err_ser =
+        serial_gpu_execution_ ? cudaStreamCreateWithFlags(&serial_infer_stream_, cudaStreamNonBlocking)
+                              : cudaSuccess;
+    if (err_up != cudaSuccess || err_vis != cudaSuccess || err_pre != cudaSuccess ||
+        err_ser != cudaSuccess) {
+      ROS_ERROR("Failed to create CUDA streams: upload=%s, vis=%s, preproc=%s, serial=%s",
                 cudaGetErrorString(err_up), cudaGetErrorString(err_vis),
-                cudaGetErrorString(err_pre));
+                cudaGetErrorString(err_pre), cudaGetErrorString(err_ser));
       ros::shutdown();
       return;
     }
@@ -779,38 +795,52 @@ class YoloDetectNode {
     gpu_jpeg_decoder_ =
         use_nvjpeg ? yolo::create_gpu_jpeg_decoder(kNumCameras, kNumPipeBufs) : nullptr;
     gpu_grid_renderer_ = yolo::create_gpu_grid_renderer();
-    ROS_INFO("CUDA pipeline: nvJPEGx%d=%s, triple_buf=%d, gpu_grid_renderer=%s", kNumCameras,
-             gpu_jpeg_decoder_ ? "ON" : "OFF (CPUx6 + GPU H2D)", kNumPipeBufs,
-             gpu_grid_renderer_ ? "ON" : "OFF (CPU fallback)");
+    ROS_INFO("CUDA pipeline: nvJPEGx%d=%s, triple_buf=%d, gpu_grid_renderer=%s, sync=%s, exec=%s",
+             kNumCameras, gpu_jpeg_decoder_ ? "ON" : "OFF (CPUx6 + GPU H2D)", kNumPipeBufs,
+             gpu_grid_renderer_ ? "ON" : "OFF (CPU fallback)",
+             blocking_sync_ok ? "BlockingSync" : "Default",
+             serial_gpu_execution_ ? "Serial1Stream" : "ConcurrentNStreams");
 
     for (const auto &cfg : slot_configs) {
       auto slot = std::make_unique<ModelSlot>();
       slot->cfg = cfg;
-      if (cudaStreamCreateWithFlags(&slot->stream, cudaStreamNonBlocking) != cudaSuccess) {
-        ROS_ERROR("Failed to create CUDA stream for model '%s'.", cfg.name.c_str());
-        slots_.clear();
-        ros::shutdown();
-        return;
-      }
 
       yolo::ModelConfig model_cfg = cfg.model;
       if (model_cfg.task == yolo::TaskType::Depth) {
         // Keep full-resolution float32 depth on GPU; host D2H happens lazily only when subscribed.
         model_cfg.depth_host_copy = false;
       }
+
       int net_w = 0, net_h = 0;
       bool net_fp16 = false;
-      bool started = slot->cpm.start(
-          [model_cfg, &net_w, &net_h, &net_fp16]() {
-            auto m = yolo::load(model_cfg);
-            if (m) {
-              net_w = m->input_width();
-              net_h = m->input_height();
-              net_fp16 = m->input_is_fp16();
-            }
-            return m;
-          },
-          kNumCameras, slot->stream);
+      bool started = false;
+      if (serial_gpu_execution_) {
+        slot->direct_infer = yolo::load(model_cfg);
+        if (slot->direct_infer) {
+          net_w = slot->direct_infer->input_width();
+          net_h = slot->direct_infer->input_height();
+          net_fp16 = slot->direct_infer->input_is_fp16();
+          started = true;
+        }
+      } else {
+        if (cudaStreamCreateWithFlags(&slot->stream, cudaStreamNonBlocking) != cudaSuccess) {
+          ROS_ERROR("Failed to create CUDA stream for model '%s'.", cfg.name.c_str());
+          slots_.clear();
+          ros::shutdown();
+          return;
+        }
+        started = slot->cpm.start(
+            [model_cfg, &net_w, &net_h, &net_fp16]() {
+              auto m = yolo::load(model_cfg);
+              if (m) {
+                net_w = m->input_width();
+                net_h = m->input_height();
+                net_fp16 = m->input_is_fp16();
+              }
+              return m;
+            },
+            kNumCameras, slot->stream);
+      }
       if (!started) {
         ROS_ERROR("Failed to load model '%s' (model=%s, task=%s, engine=%s).", cfg.name.c_str(),
                   yolo::version_name(cfg.model.version), yolo::task_name(cfg.model.task),
@@ -951,6 +981,10 @@ class YoloDetectNode {
       for (int c = 0; c < kNumCameras; ++c) {
         shared_gpu_inputs_[b][c].reset();
       }
+    }
+    if (serial_infer_stream_ != nullptr) {
+      cudaStreamDestroy(serial_infer_stream_);
+      serial_infer_stream_ = nullptr;
     }
     if (preproc_stream_ != nullptr) {
       cudaStreamDestroy(preproc_stream_);
@@ -1153,39 +1187,6 @@ class YoloDetectNode {
       const DecodedFrameSlot &frame = pipe_slots_[my_buf];
       const auto t_infer_start = std::chrono::steady_clock::now();
 
-      // 并发派发到所有模型：独享尺寸模型（如 OBB / Depth）立即启动，同尺寸模型共享单次 GPU 预处理
-      std::vector<std::vector<std::shared_future<yolo::FrameResult>>> all_futures(slots_.size());
-      for (size_t s = 0; s < slots_.size(); ++s) {
-        if (slots_[s]->shared_group_idx < 0) {
-          all_futures[s] = slots_[s]->cpm.commits(frame.yoloimages);
-        }
-      }
-      for (const auto &grp : shared_preproc_groups_) {
-        const size_t elem_bytes = grp->is_fp16 ? 2 : 4;
-        const size_t per_cam_bytes =
-            static_cast<size_t>(grp->net_w) * grp->net_h * 3 * elem_bytes;
-        uint8_t *base_ptr = grp->tensor_buf.gpu(static_cast<size_t>(kNumCameras) * per_cam_bytes);
-        if (yolo::preprocess_batch_gpu(frame.yoloimages, grp->net_w, grp->net_h, grp->is_fp16,
-                                       base_ptr, preproc_stream_) &&
-            cudaEventRecord(grp->done_event, preproc_stream_) == cudaSuccess) {
-          std::vector<yolo::Image> shared_imgs;
-          shared_imgs.reserve(kNumCameras);
-          for (int c = 0; c < kNumCameras; ++c) {
-            shared_imgs.push_back(yolo::Image::from_gpu_tensor(
-                base_ptr + static_cast<size_t>(c) * per_cam_bytes, frame.yoloimages[c].width,
-                frame.yoloimages[c].height, frame.yoloimages[c].gpu_bgrptr));
-          }
-          for (size_t s : grp->slot_indices) {
-            cudaStreamWaitEvent(slots_[s]->stream, grp->done_event, 0);
-            all_futures[s] = slots_[s]->cpm.commits(shared_imgs);
-          }
-        } else {
-          for (size_t s : grp->slot_indices) {
-            all_futures[s] = slots_[s]->cpm.commits(frame.yoloimages);
-          }
-        }
-      }
-
       VisPacket pkt;
       pkt.headers = frame.headers;
       pkt.src_w.resize(kNumCameras);
@@ -1198,12 +1199,113 @@ class YoloDetectNode {
       pkt.decode_ms = frame.decode_ms;
       pkt.upload_ms = frame.upload_ms;
       pkt.t_cb_start = frame.t_cb_start;
-
       pkt.all_results.resize(slots_.size());
-      for (size_t s = 0; s < slots_.size(); ++s) {
-        pkt.all_results[s].reserve(kNumCameras);
-        for (int c = 0; c < kNumCameras; ++c) {
-          pkt.all_results[s].push_back(all_futures[s][c].get());
+
+      if (serial_gpu_execution_) {
+        // 单流顺序连续提交（免中间同步）：
+        // Pass 1 一次性将共享预处理 + 全部模型的 E2E CUDA Graph 连续排入 serial_infer_stream_，
+        // 消除模型间 host 同步空泡；Pass 2/3 基于各模型独立 cudaEvent 在 GPU 运行后续模型期间
+        // 并行完成 Segment Stage-B 掩码排队与前序模型 CPU 解包。
+        std::vector<bool> group_ok(shared_preproc_groups_.size(), false);
+        std::vector<std::vector<yolo::Image>> group_imgs(shared_preproc_groups_.size());
+        for (size_t g = 0; g < shared_preproc_groups_.size(); ++g) {
+          const auto &grp = shared_preproc_groups_[g];
+          const size_t elem_bytes = grp->is_fp16 ? 2 : 4;
+          const size_t per_cam_bytes =
+              static_cast<size_t>(grp->net_w) * grp->net_h * 3 * elem_bytes;
+          uint8_t *base_ptr =
+              grp->tensor_buf.gpu(static_cast<size_t>(kNumCameras) * per_cam_bytes);
+          if (yolo::preprocess_batch_gpu(frame.yoloimages, grp->net_w, grp->net_h, grp->is_fp16,
+                                         base_ptr, serial_infer_stream_)) {
+            group_imgs[g].reserve(kNumCameras);
+            for (int c = 0; c < kNumCameras; ++c) {
+              group_imgs[g].push_back(yolo::Image::from_gpu_tensor(
+                  base_ptr + static_cast<size_t>(c) * per_cam_bytes, frame.yoloimages[c].width,
+                  frame.yoloimages[c].height, frame.yoloimages[c].gpu_bgrptr));
+            }
+            group_ok[g] = true;
+          }
+        }
+
+        // Pass 1: 连续提交全部模型（无任何中间 cudaStreamSynchronize）
+        std::vector<bool> enqueued(slots_.size(), false);
+        for (size_t s = 0; s < slots_.size(); ++s) {
+          const int gidx = slots_[s]->shared_group_idx;
+          const auto &inputs =
+              (gidx >= 0 && group_ok[static_cast<size_t>(gidx)]) ? group_imgs[static_cast<size_t>(gidx)]
+                                                                 : frame.yoloimages;
+          enqueued[s] =
+              slots_[s]->direct_infer->enqueue_forwards(inputs, serial_infer_stream_);
+        }
+
+        // Pass 2: 尽早响应 Stage-2 模型（Segment）Stage-A 事件，在其后续模型仍在 GPU 执行时
+        // 将 Stage-B 掩码核提前追加至流尾
+        for (size_t s = 0; s < slots_.size(); ++s) {
+          if (enqueued[s] && slots_[s]->direct_infer->needs_stage2()) {
+            slots_[s]->direct_infer->prepare_stage2(serial_infer_stream_);
+          }
+        }
+
+        // Pass 3a: 按各自完成事件回收非 Stage-2 模型
+        for (size_t s = 0; s < slots_.size(); ++s) {
+          if (enqueued[s] && !slots_[s]->direct_infer->needs_stage2()) {
+            pkt.all_results[s] =
+                slots_[s]->direct_infer->collect_forwards(serial_infer_stream_);
+          }
+        }
+
+        // Pass 3b: 回收 Stage-2 模型（Stage-B 紧随流尾完成）
+        for (size_t s = 0; s < slots_.size(); ++s) {
+          if (enqueued[s] && slots_[s]->direct_infer->needs_stage2()) {
+            pkt.all_results[s] =
+                slots_[s]->direct_infer->collect_forwards(serial_infer_stream_);
+          }
+        }
+
+        for (size_t s = 0; s < slots_.size(); ++s) {
+          if (pkt.all_results[s].size() < static_cast<size_t>(kNumCameras)) {
+            pkt.all_results[s].resize(kNumCameras);
+          }
+        }
+      } else {
+        // 多流并发派发：独享尺寸模型立即启动，同尺寸模型共享单次 GPU 预处理
+        std::vector<std::vector<std::shared_future<yolo::FrameResult>>> all_futures(slots_.size());
+        for (size_t s = 0; s < slots_.size(); ++s) {
+          if (slots_[s]->shared_group_idx < 0) {
+            all_futures[s] = slots_[s]->cpm.commits(frame.yoloimages);
+          }
+        }
+        for (const auto &grp : shared_preproc_groups_) {
+          const size_t elem_bytes = grp->is_fp16 ? 2 : 4;
+          const size_t per_cam_bytes =
+              static_cast<size_t>(grp->net_w) * grp->net_h * 3 * elem_bytes;
+          uint8_t *base_ptr =
+              grp->tensor_buf.gpu(static_cast<size_t>(kNumCameras) * per_cam_bytes);
+          if (yolo::preprocess_batch_gpu(frame.yoloimages, grp->net_w, grp->net_h, grp->is_fp16,
+                                         base_ptr, preproc_stream_) &&
+              cudaEventRecord(grp->done_event, preproc_stream_) == cudaSuccess) {
+            std::vector<yolo::Image> shared_imgs;
+            shared_imgs.reserve(kNumCameras);
+            for (int c = 0; c < kNumCameras; ++c) {
+              shared_imgs.push_back(yolo::Image::from_gpu_tensor(
+                  base_ptr + static_cast<size_t>(c) * per_cam_bytes, frame.yoloimages[c].width,
+                  frame.yoloimages[c].height, frame.yoloimages[c].gpu_bgrptr));
+            }
+            for (size_t s : grp->slot_indices) {
+              cudaStreamWaitEvent(slots_[s]->stream, grp->done_event, 0);
+              all_futures[s] = slots_[s]->cpm.commits(shared_imgs);
+            }
+          } else {
+            for (size_t s : grp->slot_indices) {
+              all_futures[s] = slots_[s]->cpm.commits(frame.yoloimages);
+            }
+          }
+        }
+        for (size_t s = 0; s < slots_.size(); ++s) {
+          pkt.all_results[s].reserve(kNumCameras);
+          for (int c = 0; c < kNumCameras; ++c) {
+            pkt.all_results[s].push_back(all_futures[s][c].get());
+          }
         }
       }
       const auto t_inferred = std::chrono::steady_clock::now();
@@ -1607,6 +1709,7 @@ class YoloDetectNode {
   cudaStream_t upload_stream_ = nullptr;
   cudaStream_t vis_stream_ = nullptr;
   cudaStream_t preproc_stream_ = nullptr;
+  cudaStream_t serial_infer_stream_ = nullptr;
 
   std::mutex pipe_mu_;
   std::condition_variable pipe_cv_;
@@ -1635,6 +1738,7 @@ class YoloDetectNode {
   bool save_output_ = false;
   bool combine_overlay_ = false;
   bool single_model_mode_ = true;
+  bool serial_gpu_execution_ = true;
   bool initialized_ = false;
 };
 
@@ -1652,9 +1756,11 @@ int main(int argc, char **argv) {
   bool save_output = false;
   bool combine_overlay = true;
   bool use_nvjpeg = true;
+  bool serial_gpu_execution = true;
   get_param("save_output", save_output, false);
   get_param("combine_overlay", combine_overlay, true);
   get_param("use_nvjpeg", use_nvjpeg, true);
+  get_param("serial_gpu_execution", serial_gpu_execution, true);
 
   // 从 multi_task.yaml (ROS 参数) 加载默认类别标签与骨架配置
   std::vector<std::string> default_coco_labels;
@@ -1696,7 +1802,8 @@ int main(int argc, char **argv) {
     slot_configs.push_back(std::move(cfg));
   }
 
-  YoloDetectNode yolo_node(slot_configs, save_output, combine_overlay, use_nvjpeg);
+  YoloDetectNode yolo_node(slot_configs, save_output, combine_overlay, use_nvjpeg,
+                           serial_gpu_execution);
   if (!yolo_node.is_ok()) {
     return -1;
   }
