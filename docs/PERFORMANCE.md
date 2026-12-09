@@ -1,6 +1,6 @@
 # `yolo-trt-ros` 性能优化全过程与量化提升报告
 
-本文档系统记录 `yolo-trt-ros` 从初版基线（**`~2.9 fps` / `~340 ms`**）演进至全流程 CUDA 加速 + 三阶段异步流水线 + 整图 E2E CUDA Graph + FP16-IO 共享预处理（**1× 实机 `e2e = 50.5 ms` / 流水线容量 `21~22 fps`；2.5× 饱和压测稳态推理 `57.4 ms` / 容量 `17.0 fps`**）的完整优化历程，逐阶段给出**瓶颈定位、代码改造、单步提升幅度、累计加速比**以及**精度回归验证结果**。
+本文档系统记录 `yolo-trt-ros` 从初版基线（**`~2.9 fps` / `~340 ms`**）演进至全流程 CUDA 加速 + 三阶段异步流水线 + 整图 E2E CUDA Graph + FP16-IO 共享预处理 + **`xprobe` 驱动的单流零中间同步连续提交与 BlockingSync 低占用调度**（**2.5× 饱和压测最高 `18.0 ~ 18.15 fps`、稳态窗口 `18.5 ~ 19.6 fps`、整图 GPU Busy `95.37%`、模型间空泡 `0.015 ms`、进程总 CPU `0.43` 核；全量 42 路 E2E `9.2 ~ 9.4 fps`**）的完整优化历程，逐阶段给出**瓶颈定位、代码改造、单步提升幅度、累计加速比**以及**精度回归验证结果**。
 
 ---
 
@@ -8,46 +8,48 @@
 
 | 项目 | 配置与测试口径 |
 | :--- | :--- |
-| **测试硬件** | NVIDIA GeForce RTX 4060 Laptop GPU（Ada Lovelace `sm_89`，**55W TDP 功耗墙**，8 GiB VRAM） |
+| **测试硬件** | NVIDIA GeForce RTX 4060 Laptop GPU（Ada Lovelace `sm_89`，24 SMs，24 MB L2，128-bit GDDR6，**55W TDP 功耗墙**，8 GiB VRAM） |
 | **双版本工具链** | **TRT8**：CUDA 11.6 + TensorRT 8.6.1.6；**TRT10**：CUDA 12.8 + TensorRT 10.10.0.31 |
-| **核心测试负载** | 开源 **nuScenes v1.0-mini 6 路环视相机**（`6 × 1600×900` JPEG，原始帧率 `11.5 Hz`），**5 个动态 Batch (`1..6`) 模型同时并发**：`yolo26s (Detect, 640)` + `yolo26n-seg (Segment, 640)` + `yolo26n-pose (Pose, 640)` + `yolo26n-obb (OBB, 1024)` + `yolo26n-depth (Depth, 768)` |
+| **剖析工具** | **`xprobe` v0.7.3**（CUPTI 逐核/整图回放/流内时间线 + 999 Hz Native CPU Callchain + NVML Triage） |
+| **核心测试负载** | 开源 **nuScenes v1.0-mini 6 路环视相机**（`6 × 1600×900` JPEG，原始帧率 `11.5 Hz`），**5 个动态 Batch (`1..6`) 模型同时运行**：`yolo26s (Detect, 640)` + `yolo26n-seg (Segment, 640)` + `yolo26n-pose (Pose, 640)` + `yolo26n-obb (OBB, 1024)` + `yolo26n-depth (Depth, 768)` |
 | **测试模式 A（1× 实机流）** | 1.0× 实时回放 + RViz 双屏订阅 `/combined_grid` 与 `/depth_grid`，衡量真实部署端到端延迟 `e2e`、零丢帧能力 `drop` 与流水线理论容量 `pipe_cap` |
-| **测试模式 B（2.5× 饱和压测）** | `rosbag play -r 2.5 -l`（输入 `~28.8 Hz`），持续顶满 GPU 55W 功耗墙，衡量极限持续帧率 `sustained_fps`、稳态推理耗时与稳态窗口峰值帧率 |
+| **测试模式 B（2.5× 饱和压测）** | `rosbag play -r 2.5 -l`（输入 `~28.8 Hz`），持续顶满 GPU 55W 功耗墙，衡量极限持续帧率 `sustained_fps`、稳态推理耗时、GPU Busy/Idle 与稳态窗口峰值帧率 |
 | **测试模式 C（全量 42 路 E2E）** | 同时订阅全部 **42 路 `1600×900` 全尺寸话题**（含 6 路 `32FC1` 原始米制深度 `depth_raw_{1..6}`），检验懒拷贝路径、满话题极限帧率与深度数值精度 |
 
 ---
 
 ## 2. 全局优化演进总览（每一步提升多少）
 
-### 2.1 六阶段端到端性能演进总表（5 模型并发 × 6 路 `1600×900`）
+### 2.1 七阶段端到端性能演进总表（5 模型 × 6 路 `1600×900`）
 
-| 优化阶段 | 核心优化动作 | 对应 Commit | 解码 + 上传 (`decode/upload`) | 5 模型推理 (`infer`) | 渲染与发布 (`vis_pub`) | 实测帧率 / 关键延迟 | 单步提升 | 相对初版累计 |
+| 优化阶段 | 核心优化动作 | 对应阶段 | 解码 + 上传 (`decode/upload`) | 5 模型推理 (`infer`) | 渲染与发布 (`vis_pub`) | 实测帧率 / 关键延迟 | 单步提升 | 相对初版累计 |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Stage 0（初版基线）** | `Debug (-O0)` + 全 42 路无条件 CPU 渲染 + 串行 CPU 解码 + `yolo26s` FP32 | `2111d15` | CPU 串行 (`~45 ms`) | `~75 ms`（FP16 化后基准） | `~220 ms`（`~180 MB/帧` CPU 拷贝） | `~340 ms/帧`（**`~2.9 fps`**） | — | `1.0×` |
 | **Stage 1（推理引擎基座）** | `yolo26s` FP32→FP16 + **Plan-A CUDA Graph**（单引擎图捕获）+ 原生 `[B,C,N]` 免转置 | `88f560e` | — | 单模型 Batch=1 降 **`3.0%~43.3%`**；`yolo26s` 降 **`60%`** | — | `yolo26s` B1 `4.783 → 1.897 ms`（P95 抖动 **`-50%`**） | 单模型推理 **`+4% ~ +152%`** | 推理引擎基座就绪 |
 | **Stage 2（CPU 侧减负）** | 切换 **`Release (-O3)`** + **按需订阅渲染**（`getNumSubscribers()>0`）+ **SIMD 深度着色** + 3×2 网格话题 | `417b103` | `36 ~ 39 ms` + `2.5 ms` | `69 ~ 74 ms` | `49 ~ 53 ms`（**`-77%`**） | `~160 ms/帧`（**`6.0 ~ 6.3 fps`**） | 吞吐 **`+114%`（2.1×）**；耗时 **`-53%`** | **`2.1×`** |
 | **Stage 3（CUDA v1 全链路 GPU 化）** | **`nvJPEG` 6 路批量 GPU 解码** + **GPU 3×2 拼图 / Segment 掩码混合 / 常量内存 Turbo LUT** + **深度懒拷贝**（免 `34.5 MB` D2H） | `44f9776` | **`11.7 ~ 14.0 ms`** + **`0.0 ms`** | `57.3 ~ 65.9 ms`（**`-13%`**） | **`2.5 ~ 3.8 ms`**（**`-94%` / 16×**） | `~76 ms/帧`（**`12.4 ~ 13.7 fps`**，首破 11.5 Hz 满帧） | 吞吐 **`+110%`（2.1×）**；耗时 **`-52%`** | **`4.5×`** |
-| **Stage 4（CUDA v2 并发流水线重构）** | **6 通道独立 `nvJPEGx6`** + **三阶段三缓冲异步流水线**（超载前置丢帧）+ **单核 3D 批量掩码** + **仿射 H2D 缓存** + `use_nvjpeg` 开关（`CPUx6+DMA`） | `b662991` | **1× 实机 `3.7 ~ 4.5 ms`**（**`-68%`**） | 1× 实机 `44 ~ 47 ms`；2.5× 压测 `56 ~ 65 ms` | GPU `1.2~1.3 ms` + CPU `1.5~1.8 ms` | **1× 实机 `e2e = 50.5 ms` / 容量 `21~22 fps` (`drop=0`)**；2.5× 峰值 `16.0~16.1 fps`；全 42 路 `7.3~7.7 fps` | 1× `e2e` **`-34%`** / 容量 **`+65%`**；42 路 **`+65%`** | 1× 容量 **`7.4×`**；饱和 **`5.5×`** |
-| **Stage 5（CUDA v3 中等收益深度优化）** | **原生 `sm_89` 编译** + **`FP16-IO` 自动直写 `__half` 融合预处理** + **3 模型共享预处理组** + **整图 E2E CUDA Graph**（动态 Batch `1..6`） | `04c5c71` | **饱和 `nvJPEGx6` `4.3 ~ 6.6 ms`**（满载阻塞 **`-90%` / 10×**） | `CPUx6+DMA` 稳态 **`57.4 ~ 59.2 ms`**（比 FP32-IO 快 **`~6 ms`**） | GPU `1.2~1.8 ms` + CPU `1.8~2.4 ms` | 2.5× 容量达 **`16.9~17.0 fps`**（TRT8 持续 `14.96` / 窗口 `15.9 fps`）；**全 42 路 `7.8~8.4 fps`**（TRT10）/`7.7~8.3 fps`（TRT8） | 满载解码阻塞 **`-90%`**；稳态推理 **`-10%`**；42 路 **`+9%~+11%`** | 1× 容量 **`7.4×+`**；42 路 **`2.9×`** |
+| **Stage 4（CUDA v2 并发流水线重构）** | **6 通道独立 `nvJPEGx6`** + **三阶段三缓冲异步流水线**（超载前置丢帧）+ **单核 3D 批量掩码** + **仿射 H2D 缓存** + `use_nvjpeg` 开关 | `b662991` | **1× 实机 `3.7 ~ 4.5 ms`**（**`-68%`**） | 1× 实机 `44 ~ 47 ms`；2.5× 压测 `56 ~ 65 ms` | GPU `1.2~1.3 ms` + CPU `1.5~1.8 ms` | **1× 实机 `e2e = 50.5 ms` / 容量 `21~22 fps` (`drop=0`)**；2.5× 持续 `15.2~15.4 fps`；42 路 `7.3~7.7 fps` | 1× `e2e` **`-34%`** / 容量 **`+65%`**；42 路 **`+65%`** | 1× 容量 **`7.4×`**；饱和 **`5.3×`** |
+| **Stage 5（CUDA v3 中等收益深度优化）** | **原生 `sm_89` 编译** + **`FP16-IO` 自动直写 `__half` 融合预处理** + **3 模型共享预处理组** + **整图 E2E CUDA Graph**（动态 Batch `1..6`） | `04c5c71` | **饱和 `nvJPEGx6` `4.3 ~ 6.6 ms`**（满载阻塞 **`-90%` / 10×**） | `CPUx6+DMA` 稳态 **`57.4 ~ 59.2 ms`**（比 FP32-IO 快 **`~6 ms`**） | GPU `1.2~1.8 ms` + CPU `1.8~2.4 ms` | 2.5× 容量 **`16.9~17.0 fps`**（持续 `14.4~15.6 fps`）；**全 42 路 `7.8~8.4 fps`**（TRT10）/`7.7~8.3 fps`（TRT8） | 满载解码阻塞 **`-90%`**；稳态推理 **`-10%`**；42 路 **`+9%~+11%`** | 饱和 **`5.4×`**；42 路 **`2.9×`** |
+| **Stage 6（CUDA v4 `xprobe` 深度剖析 + 单流零空泡调度）** | **`BlockingSync`（设备+事件双阻塞）** + **单流顺序执行（`serial_gpu_execution: true` 消 L2 冲刷）** + **`set_run_dims` 脏标记缓存** + **单流 3-Pass 零中间同步连续提交** | `43de860` | **`nvJPEGx6` `4.5 ~ 6.8 ms`**（默认开启，进程总 CPU 仅 **`0.43` 核**） | 5 模型整图 GPU 耗时 **`50.3 ~ 52.5 ms`**（模型间空泡 **`0.015 ms`**） | GPU `1.4~2.3 ms` + CPU `1.7~2.9 ms` | 2.5× 持续最高 **`17.99` (TRT10) / `18.15 fps` (TRT8)**（稳态窗口 **`18.5~19.6 fps`**，容量 **`20.3~20.5 fps`**）；**全 42 路 `9.2~9.4 fps`**；**GPU Busy `95.37%`** | **CPU `-91%`**；2.5× 饱和 **`+11%~+25%`**；模型间空泡 **`-97%`**；GPU Idle **`-35%`**；42 路 **`+11%~+14%`** | 饱和 **`6.2×`**；42 路 **`3.2×`** |
 
-### 2.2 单帧端到端耗时与实时吞吐演进图（1× 实机 5 模型 × 6 路）
+### 2.2 端到端吞吐与全量 42 路并发演进图
 
 ```mermaid
 xychart-beta
-    title "5 模型并发 × 6 路 1600x900 端到端单帧耗时演进 (ms，越低越好)"
-    x-axis ["Stage 0 基线", "Stage 2 Release+按需", "Stage 3 CUDA v1", "Stage 4-5 CUDA v2/v3"]
-    y-axis "端到端耗时 (ms)" 0 --> 360
-    bar [340, 160, 76, 50.5]
-    line [340, 160, 76, 50.5]
+    title "2.5x 饱和压测 5 模型 x 6 路持续吞吐演进 (FPS，越高越好)"
+    x-axis ["Stage 0 基线", "Stage 2 Release", "Stage 3 CUDA v1", "Stage 4 CUDA v2", "Stage 5 CUDA v3", "Stage 6 单流+零空泡"]
+    y-axis "饱和持续吞吐 (FPS)" 0 --> 20
+    bar [2.9, 6.2, 13.0, 15.2, 15.6, 18.0]
+    line [2.9, 6.2, 13.0, 15.2, 15.6, 18.0]
 ```
 
 ```mermaid
 xychart-beta
     title "全量 42 路全尺寸 ROS 话题并发实测吞吐演进 (FPS，越高越好)"
-    x-axis ["Stage 0 基线", "Stage 3 CUDA v1", "Stage 4 CUDA v2 (FP32-IO)", "Stage 5 CUDA v3 (FP16-IO)"]
-    y-axis "42 路并发帧率 (FPS)" 0 --> 10
-    bar [2.9, 4.5, 7.5, 8.4]
-    line [2.9, 4.5, 7.5, 8.4]
+    x-axis ["Stage 0 基线", "Stage 3 CUDA v1", "Stage 4 CUDA v2", "Stage 5 FP16-IO", "Stage 6 单流+零空泡"]
+    y-axis "42 路并发帧率 (FPS)" 0 --> 10.5
+    bar [2.9, 4.5, 7.5, 8.4, 9.4]
+    line [2.9, 4.5, 7.5, 8.4, 9.4]
 ```
 
 ---
@@ -139,9 +141,9 @@ xychart-beta
   3. `SegmentTask` 对每个检测实例循环单独发射 1 次 `decode_single_mask_kernel`；`YoloTaskBase` 每帧重复 H2D 拷贝 30 次固定不变的仿射矩阵。
 - **关键改动**（[`src/yolo.hpp`](../src/yolo.hpp)、[`src/yolo.cu`](../src/yolo.cu)、[`src/detect.cpp`](../src/detect.cpp)）：
   - `IGpuJpegDecoder` 升级为 **6 路独立高优先级 `(nvjpegHandle, nvjpegJpegState, cudaStream)` 通道 + 3 缓冲显存槽**，配合常驻 6 线程 `ParallelDecodePool` 实现无锁真并行解码；
-  - 构建 **三阶段三缓冲异步流水线**：`Stage 0（零拷贝暂存，超载丢帧前置零 GPU 浪费）` → `Stage 1（按需 1 帧预解码）` ⇄ `Stage 2（5 模型独立流推理 + GPU 拼图/深度伪彩）` ⇄ `Stage 3（独立 CPU 发布线程绘制细框/骨架/标签）`；
+  - 构建 **三阶段三缓冲异步流水线**：`Stage 0（零拷贝暂存，超载丢帧前置零 GPU 浪费）` → `Stage 1（按需 1 帧预解码）` ⇄ `Stage 2（5 模型推理 + GPU 拼图/深度伪彩）` ⇄ `Stage 3（独立 CPU 发布线程绘制细框/骨架/标签）`；
   - `SegmentTask` 合并为单次 3D 核函数 `decode_batch_masks_kernel`；`YoloTaskBase` 增加固定分辨率仿射矩阵 H2D 缓存；
-  - 新增 `use_nvjpeg` 开关（`false` 时切至 `CPUx6 + 高优先级 Copy Engine DMA`，避免低功耗 GPU 满载下 `nvJPEG` 与 TRT 争抢 SM/功耗预算）。
+  - 新增 `use_nvjpeg` 开关（`false` 时切至 `CPUx6 + 高优先级 Copy Engine DMA`）。
 - **实测单步收益**：
 
 | 测试场景 | Stage 3 (`CUDA v1`) | Stage 4 (`CUDA v2`) | 单步变化 |
@@ -168,12 +170,12 @@ xychart-beta
   4. **整图 E2E CUDA Graph**：新增 `trt::Infer::forward_direct(...)`、`YoloTaskBase::run_e2e_gpu_stage`、单核计数清零 `reset_boxarray_counts_kernel` 与单核 3D `unletterbox_depth_batch_kernel`，将 5 大任务的 `[可选预处理] + TRT + 后处理 + D2H` 整体捕获进单张 `cudaGraphExec_t`（按 `batch_size` 预热以兼容三缓冲轮转指针，TRT10 & TRT8 全部 5 模型 100% 捕获、0 回退）。
 - **实测单步收益**：
 
-#### （1）2.5× 饱和压测 8 组全矩阵 A/B 对比（动态 Batch `1..6`，5 模型 × 6 路）
+#### （1）2.5× 饱和压测 8 组全矩阵 A/B 对比（动态 Batch `1..6`，5 流并发基线）
 
 | 版本与模式 | 解码耗时 | 5 模型稳态推理 | 流水线峰值容量 (`pipe_cap`) | 稳态窗口 / 持续帧率 | 对比变化 |
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | **TRT10** `FP32-IO` + `nvJPEGx6` | `4.1 ~ 6.1 ms` | `66.0 ~ 67.5 ms` | `15.0 fps` | `14.8` / `14.26 fps` | 满载解码阻塞较 Stage 4 降 **`10×`** |
-| **TRT10** `FP16-IO` + `nvJPEGx6` | `4.5 ~ 6.6 ms` | `65.1 ~ 67.5 ms` | `15.0 fps` | `14.9` / `14.25 fps` | 55W 功耗墙收敛 |
+| **TRT10** `FP16-IO` + `nvJPEGx6` | `4.5 ~ 6.6 ms` | `65.1 ~ 67.5 ms` | `15.0 fps` | `14.9` / `14.25 fps` | 55W 功耗墙 + L2 缓存争抢 |
 | **TRT10** `FP32-IO` + `CPUx6+DMA` | `9.0 ~ 13.6 ms` | `58.4 ~ 66.0 ms` | `16.7 fps` | `15.5` / `14.45 fps` | 较 `nvJPEGx6` 释放 SM/功耗 |
 | **TRT10** `FP16-IO` + `CPUx6+DMA` | `5.3 ~ 10.4 ms` | **`57.7 ~ 59.2 ms`** | **`16.9 fps`** | `15.3` / `14.49 fps` | **稳态推理较 FP32-IO 降 `~6 ms`（-10%）** |
 | **TRT8** `FP32-IO` + `nvJPEGx6` | `4.5 ~ 6.1 ms` | `63.0 ~ 65.5 ms` | `15.7 fps` | `15.3` / `14.82 fps` | 满载解码阻塞较 Stage 4 降 **`10×`** |
@@ -181,7 +183,7 @@ xychart-beta
 | **TRT8** `FP32-IO` + `CPUx6+DMA` | `7.6 ~ 14.4 ms` | `57.6 ~ 66.4 ms` | `16.9 fps` | `15.6` / `14.51 fps` | 基准对照组 |
 | **TRT8** `FP16-IO` + `CPUx6+DMA` | `6.8 ~ 10.3 ms` | **`57.4 ~ 58.6 ms`** | **`17.0 fps`** | **`15.9`** / **`14.96 fps`** | **稳态推理降 `~6 ms`（-10%）；持续 `+3.1%`** |
 
-#### （2）全量 42 路全尺寸 ROS 话题并发 A/B（1× bag，5 秒窗口，含 6 路 `32FC1` 原始深度）
+#### （2）全量 42 路全尺寸 ROS 话题并发 A/B（1× bag，含 6 路 `32FC1` 原始深度）
 
 | 推理后端 | `FP32-IO` 42 路吞吐 (`depth_raw`) | `FP16-IO` 42 路吞吐 (`depth_raw`) | 单步提升 | `depth_raw` 均值误差 (`FP16-IO` vs `FP32-IO`) |
 | :--- | :---: | :---: | :---: | :---: |
@@ -190,27 +192,82 @@ xychart-beta
 
 ---
 
+### Stage 6：CUDA v4 `xprobe` 深度剖析驱动 — BlockingSync、单流去 L2 冲刷、`set_run_dims` 缓存与 3-Pass 零中间同步（`43de860`）
+
+借助 **`xprobe` v0.7.3**（CUPTI 逐核/整图回放/流内时间线 + 999 Hz Native CPU Callchain + NVML Triage）对 Stage 5 系统进行了端到端深度剖析，定位并连续消除了 **4 个隐藏极深的系统级与调度级瓶颈**：
+
+#### 6.1 瓶颈 1：5 线程 `cudaStreamSynchronize` 自旋空转吞噬 5 颗 CPU 核 → `BlockingSync`（CPU **`-86% ~ -92%`**）
+- **`xprobe --cpu-sample` 实证**：Stage 5 下进程 CPU 高达 **`5.01 ~ 5.33` 核**，其中 **`84.5% ~ 93.0%`** 的 CPU 采样全部浪费在 `cudaStreamSynchronize_ptsz` 默认 Spin-Wait 忙等自旋中。
+- **改造**（[`src/detect.cpp`](../src/detect.cpp)）：在初始化首个 CUDA 上下文前调用 `cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync)`。
+- **单步收益**：
+  - `CPUx6+DMA` 进程总 CPU：**`5.33 → 0.76` 核（`-85.7%`）**；
+  - `nvJPEGx6` 进程总 CPU：**`5.01 → 0.40 ~ 0.43` 核（`-91.4%`）**，调度排队 `runqueue` 降 **`-79.6%`**，GPU 温度下降 **`5°C`**。
+
+#### 6.2 瓶颈 2：5 流并发严重冲刷 24 MB L2 缓存 → 单流顺序执行 `serial_gpu_execution: true`（吞吐 **`+11% ~ +25%`**）
+- **逐模型单独 vs 并发 `xprobe` 剖析（Batch=6，`1600×900` FP16-IO，TRT10）**：
+
+| 运行模式 | 单帧耗时 / 吞吐 | NVML `SM%` / `Mem%` | `Conv/GEMM(XMMA)` | `cuTensor(Perm)` 均值 | `Pointwise` 均值 | 关键发现 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Detect 单独** (`yolo26s`, 640) | `11.54 ms` | `42% / 23%` (`55.2W`) | `74.0%` | `28.1 µs` | `25.4 µs` | 单模型 Batch=6 已触达 55W 墙 |
+| **Segment 单独** (`yolo26n-seg`, 640) | `7.00 ms` | `32% / 21%` (`57.6W`) | `68.6%` | `16.3 µs` | `13.7 µs` | 同上 |
+| **Pose 单独** (`yolo26n-pose`, 640) | `5.60 ms` | `29% / 19%` (`55.0W`) | `66.6%` | `14.7 µs` | `11.3 µs` | 同上 |
+| **OBB 单独** (`yolo26n-obb`, 1024) | `14.62 ms` | `23% / 18%` (`56.2W`) | `59.4%` | `62.5 µs` | `26.7 µs` | 高分辨率 `cuTensor` 占比最高 (`17.7%`) |
+| **Depth 单独** (`yolo26n-depth`, 768) | `17.58 ms` | `93% / 65%` (`55.1W`) | `79.3%` | `26.8 µs` | — | 5 模型中唯一显存+算力双高核 |
+| **5 模型单流顺序 (`all5_seq`)** | **`56.23 ms` (`17.8 fps`)** | **`100% / 62.0%`** | `70.1%` | **`32.6 µs`** | **`21.1 µs`** | 等于 5 模型独立之和 (`56.34 ms`)，零额外开销 |
+| **5 模型 5 流并发 (`all5_conc`)** | `65.75 ms` (`15.2 fps`) | `92% / 73.2%` | `66.6%` | `51.4 µs` (**`+57.7%`**) | `44.0 µs` (**`+108.5%`**) | **24 MB L2 缓存严重冲刷，白白变慢 `17%`！** |
+
+- **改造**（[`src/detect.cpp`](../src/detect.cpp)）：新增 `serial_gpu_execution: true`（默认开启）并恢复默认 `use_nvjpeg: true`。单流模式下直接经由单一非阻塞 `serial_infer_stream_` 顺序调度共享预处理组与 5 模型，彻底省去 5 个 `cpm::Instance` 工作线程（总线程数 `24 → 19`）。
+- **真实 ROS 1 6 路 `2.5×` 饱和压测 A/B 收益**：
+
+| 后端与解码模式 | 5 流并发 (`serial=false`) | 单流顺序 (`serial=true`) | 单步提速 | 显存带宽占比 (`Mem%`) / 稳态峰值 |
+| :--- | :---: | :---: | :---: | :--- |
+| **TRT10 `nvJPEGx6`** | `14.40 fps` | **`17.99 fps`** | **`+24.9%`** | `Mem%`: `76.0% → 59.0%`；稳态 `18.4~19.2 fps`，容量 **`20.3 fps`** |
+| **TRT10 `CPUx6+DMA`** | `15.58 fps` | **`17.30 fps`** | **`+11.0%`** | `Mem%`: `80.3% → 61.1%`；稳态 `18.2 fps` |
+| **TRT8 `CPUx6+DMA`** | `14.94 fps` | **`17.06 ~ 18.15 fps`** | **`+14.2% ~ +21.5%`** | 稳态 `18.5 ~ 19.6 fps`，`infer` 低至 **`46.7 ms`**（容量 **`20.5 fps`**） |
+| **TRT8 `nvJPEGx6`** | `14.63 fps` | **`17.22 ~ 17.53 fps`** | **`+17.7% ~ +19.8%`** | 稳态 `18.2 ~ 18.5 fps`，CPU 仅 `~0.43` 核 |
+
+#### 6.3 瓶颈 3 & 4：`set_run_dims` 重复调用 + 单流模型间 `0.54~1.48 ms` 同步空泡 → 脏标记缓存 + 3-Pass 零中间同步连续提交 + `cudaEventBlockingSync`
+- **`xprobe` 复测定位**：切到单流后，`G1_graphs` 显示 5 模型整图回放总和仅 **`51.12 ms`（理论上限 `19.56 fps`）**，但 GPU 仍有 **`7.13%`（`~3.8 ms/帧`）** 的空闲空泡——其中帧内 4 次模型切换产生 `164` 次 `0.2~2.0 ms`（均值 `0.541 ms`）的同步间隙，且最大空泡 CPU 切片 **100% 命中 `trt::InferImpl::set_run_dims()`**。
+- **关键改动**（[`src/infer.cu`](../src/infer.cu)、[`src/yolo.hpp`](../src/yolo.hpp)、[`src/yolo.cu`](../src/yolo.cu)、[`src/detect.cpp`](../src/detect.cpp)）：
+  1. **脏标记缓存跳过**：`InferImpl` 缓存 `is_input` / `static_dims` / `run_dims`，`YoloTaskBase::begin_batch` 缓存 `last_batch_size_`，batch 不变时完全跳过 TRT `setInputShape`/`getTensorShape`；
+  2. **3-Pass 零中间同步连续提交**：`ITaskInfer` 拆分 `enqueue_forwards()`、`prepare_stage2()`、`collect_forwards()`。`detect.cpp` 先 **Pass 1** 连续将 5 个 E2E CUDA Graph 一次性排入 `serial_infer_stream_`（零中间 `cudaStreamSynchronize`）；**Pass 2** 尽早响应 `Segment` Stage-A 事件，在 GPU 执行 Pose/OBB/Depth 期间将 `decode_batch_masks_kernel` 追加至流尾；**Pass 3a/3b** 按各自 `cudaEventSynchronize` 随算随解包；
+  3. **`cudaEventBlockingSync` 避坑**：`xprobe` 999 Hz 采样实时捕获到默认 `cudaEventCreate` 会忽略设备级 `cudaDeviceScheduleBlockingSync` 导致 `cuEventSynchronize` 空转 `+0.92` 核 CPU；将 `ev_post_` 与 `ev_mask_done_` 显式改为 `cudaEventCreateWithFlags(..., cudaEventBlockingSync)` 后 CPU 立即回归 **`0.43` 核**。
+- **`xprobe` 最终前后量化对比（TRT10 `Serial1Stream + nvJPEGx6`，`2.5×` 饱和包）**：
+
+| 指标 | 单流初版（每模型同步 + 未缓存 dims） | 单流终版（脏标记 + 3-Pass 零中间同步 + BlockingSync Event） | 变化 |
+| :--- | :---: | :---: | :---: |
+| **帧内模型间空泡**（216/216 次切换） | `164` 次 `0.2~2.0 ms`（均值 **`0.541 ms`**） | **216/216 全部 `<0.2 ms`，均值 `0.015 ms`（15 µs）** | **`-97.2%`**（近乎归零） |
+| **整图 CUDA Graph GPU Busy / Idle**（`G1`, 3000 ms） | `92.84%` / `7.16%`（`2785.7 ms` 有效 GPU 图） | **`95.37%` / `4.63%`**（**`2843.9 ms`** 有效 GPU 图） | **Idle `-35.3%`** |
+| **流内逐核 GPU Busy / Idle**（`S3`, 1000 ms） | `92.87%` / `7.13%` | **`94.95%` / `5.05%`** | **Idle `-29.2%`** |
+| **`cudaGraphLaunch → graph_start` 排队深度**（`G2`） | `p50=0.146 ms` / `max=1.056 ms` | **`p50=17.08 ms` / `p95=37.67 ms` / `max=38.85 ms`** | 5 模型一次连续入队实证 |
+| **`set_run_dims` / `setInputShape` CPU 命中** | 最大空泡切片 `100%` 命中 | **`0` 命中** | 完全消除 |
+| **进程 CPU 占用 / 调度排队 (`runqueue`)** | `0.41~0.45` 核 / `44.2 ms` | **`0.43~0.46` 核 / `7.0 ms`** | **`runqueue -84.2%`** |
+| **全量 42 路全尺寸 E2E 回归（1× bag）** | TRT10 `7.8~8.4` / TRT8 `7.7~8.3 fps` | **TRT10 `9.2~9.3 fps` (`depth_raw 8.9`) / TRT8 `9.2~9.4 fps` (`depth_raw 8.1`)** | **`+11% ~ +14%`** |
+
+---
+
 ## 4. 精度一致性与回归验证清单
 
 全部优化过程均以**“零精度退化、双版本严格兼容”**为红线，以下回归均实测通过：
 
 1. **TRT8 vs TRT10 精度对齐**：全部 10 个核心模型（涵盖 Detect / Segment / Pose / OBB / Depth）逐图比对目标数与框坐标 **100% 一致**，`YOLO26-Depth` 米制深度误差 `depth_mae = 0.000000 m`。
-2. **`FP16-IO` vs `FP32-IO` 精度对齐**：6 路 nuScenes 实测 `depth_raw` 均值差仅 `0.00 ~ 0.01 m`，抓图目视检测框、实例掩码、17 关键点骨架、OBB 旋转框与 Turbo 伪彩深度图均清晰对齐无异常。
-3. **6 用例 ROS Bag 全量端到端回归（`ALL_6_ROS_BAG_E2E_TESTS_PASSED`）**：`trt8_single_detect`、`trt8_multi_5tasks_fp32io`、`trt8_multi_5tasks_fp16io`、`trt10_single_detect`、`trt10_multi_5tasks_fp32io`、`trt10_multi_5tasks_fp16io` 全部 `PASS`，全部 5 模型均在 TRT8 与 TRT10 上 100% 成功捕获整图 E2E CUDA Graph（0 回退）。
+2. **`FP16-IO` vs `FP32-IO` 精度对齐**：6 路 nuScenes 实测 `depth_raw` 均值差仅 `0.00 ~ 0.01 m`。
+3. **双版本 42 话题全量 E2E 回归 + 视觉核查**：Stage 6 改造后分别在 **TRT10 (`CUDA 12.8`)** 与 **TRT8 (`CUDA 11.6`)** 上跑通全部 42 路全分辨率话题回归（`VERIFICATION_RESULT=PASS`，全部 5 模型 100% 捕获整图 E2E CUDA Graph、0 回退），并逐张人工目视核查 `/combined_grid`、`/depth_grid` 及 `segment_result_mosaic`，确认异步 `prepare_stage2` / `collect_forwards` 下的实例掩码、检测框、OBB 旋转框、17 关键点骨架与米制深度图均像素级精确对齐。
 
 ---
 
 ## 5. 当前瓶颈分析与下一阶段提速空间
 
-经过 Stage 1 → Stage 5 的系统化优化，**主机端（CPU 解码/渲染/拷贝/Kernel 发射）和显存带宽瓶颈已基本清零**：
-- 1× 实机下 `decode (3.7~4.5 ms)`、`gpu_vis (1.3 ms)`、`cpu_vis (1.5 ms)` 已全部被三阶段流水线重叠隐藏；
-- 2.5× 饱和压测下，**90% 以上的帧周期纯粹消耗在 5 个 TensorRT FP16 引擎本身的张量计算上**（5 模型 × 6 路 × ~15.5 fps ≈ **465 次/秒推理**），使 **RTX 4060 Laptop 的 55W TDP 功耗墙持续顶满**。
+经过 Stage 1 → Stage 6 的系统化优化与 `xprobe` 硬件级核验，**软件侧（主机 CPU、驱动同步、L2 缓存争抢、Kernel 发射、显存拷贝）开销已基本榨干至物理极限**：
+- **进程总 CPU 仅 `0.43` 核**（其中 `~68%` 仅为 `nvjpegDecode` 的轻量 Huffman 解析，0 忙等自旋，调度排队 `7.0 ms`）；
+- **GPU 整图有效利用率高达 `95.37%`**，5 模型帧内切换空泡仅 **`0.015 ms`（15 µs）**；剩余 `4.63%`（`~2.5 ms/帧`）全为帧间必要开销（1.8 ms GPU 3×2 拼图与深度伪彩 + 0.22 ms 共享预处理 + 0.04 ms Segment Stage-B）；
+- 在本机 RTX 4060 Laptop 上，连续无喘息满载使 GPU 持续顶死 **55W `sw_power_cap` 功耗墙**（`54.93 W` / `62°C`）；在更高 TDP 桌面级 GPU 或 Orin 上，Stage 5~6 消除的发射、带宽与 ~2.5 ms 帧内同步空泡将线性转化为更高帧率。
 
-如需进一步突破当前 55W 硬件功耗上限，下一阶段高收益方向如下：
+如需进一步突破当前 55W 硬件算力上限，后续优化方向为算法与硬件维度：
 
 | 方向 | 预计收益 | 权衡与适用场景 |
 | :--- | :---: | :--- |
-| **INT8 量化（PTQ / QAT，重点量化 `yolo26s` / `obb` / `depth`）** | **`+40% ~ +80%`**（5 模型压至 `~32 ~ 40 ms`） | 需准备 200~500 张标定图并复核 mAP / Depth MAE，适合固定场景量产部署 |
+| **INT8 量化（PTQ / QAT，重点量化 `yolo26s` / `obb` / `depth`）** | **`+40% ~ +80%`**（5 模型压至 `~28 ~ 36 ms`） | 需准备 200~500 张标定图并复核 mAP / Depth MAE，适合固定场景量产部署 |
 | **按任务差异化降频调度（如 OBB / Depth 隔帧跑 1/2 频率）** | **`+35% ~ +55%`** | 静态障碍/深度变化慢于动态目标，主检测/分割/姿态维持全帧率 |
 | **适度下调 OBB (`1024→768/640`) / Depth (`768→512`) 输入分辨率** | **`+20% ~ +35%`** | 小目标/远距细节略有取舍，换取显著算力释放 |
-| **部署至高 TDP 桌面级/车载 GPU（如 RTX 4080/4090、Orin AGX）** | **线性释放 E2E Graph + 共享预处理 + FP16-IO 全部红利** | 脱离 55W 功耗墙后，Stage 4~5 减少的发射与带宽开销将直接转化为成比例 FPS 涨幅 |
+| **部署至高 TDP 桌面级/车载 GPU（如 RTX 4080/4090、Orin AGX）** | **线性释放 E2E Graph + 单流去 L2 冲刷 + 零空泡全部红利** | 脱离 55W 功耗墙后，帧率可随算力线性放大 |
