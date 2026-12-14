@@ -427,6 +427,8 @@ struct ModelSlotConfig {
   VisualizeOptions vis;
   std::string output_topic_prefix = "detection_result";
   std::string depth_raw_topic_prefix = "depth_raw";
+  int infer_interval = 1;  // Run inference once every N frames (1 = every frame)
+  int infer_phase = -1;    // Optional frame phase in [0, infer_interval-1]; -1 = auto-stagger
 };
 
 struct ModelSlot {
@@ -438,6 +440,8 @@ struct ModelSlot {
   int shared_group_idx = -1;
   std::shared_ptr<yolo::ITaskInfer> direct_infer;  // Used in serial_gpu_execution mode
   cpm::Instance<yolo::FrameResult, yolo::Image, yolo::ITaskInfer> cpm;
+  std::vector<yolo::FrameResult> cached_results;   // Reused on skipped frames when infer_interval > 1
+  bool has_cached_results = false;
   std::vector<ros::Publisher> vis_pubs;
   std::vector<ros::Publisher> depth_raw_pubs;
 
@@ -622,6 +626,12 @@ bool parse_slot_from_xmlrpc(XmlRpc::XmlRpcValue &entry, size_t idx, ModelSlotCon
   if (entry.hasMember("labels")) parse_string_list(entry["labels"], out.vis.labels);
   if (entry.hasMember("skeleton")) parse_skeleton_list(entry["skeleton"], out.vis.skeleton);
   xmlrpc_get_bool(entry, "use_cuda_graph", out.model.use_cuda_graph);
+  if (xmlrpc_get_double(entry, "infer_interval", v)) {
+    out.infer_interval = std::max(1, static_cast<int>(v));
+  }
+  if (xmlrpc_get_double(entry, "infer_phase", v)) {
+    out.infer_phase = static_cast<int>(v);
+  }
 
   out.output_topic_prefix = default_topic_prefix(out.model.task, out.name);
   xmlrpc_get_string(entry, "output_topic_prefix", out.output_topic_prefix);
@@ -728,6 +738,10 @@ struct VisPacket {
   bool has_gpu_depth_grid = false;
   cv::Mat depth_grid_bgr;
 
+  int async_grid_slot = -1;
+  bool async_has_bgr_grid = false;
+  bool async_has_depth_grid = false;
+
   std::vector<cv::Mat> full_host_images;
   std::vector<std::vector<cv::Mat>> full_host_depths;
 
@@ -786,6 +800,14 @@ class YoloDetectNode {
       return;
     }
     for (int b = 0; b < kNumPipeBufs; ++b) {
+      if (cudaEventCreateWithFlags(&pipe_read_done_ev_[b],
+                                   cudaEventBlockingSync | cudaEventDisableTiming) != cudaSuccess) {
+        ROS_ERROR("Failed to create pipe_read_done CUDA events.");
+        ros::shutdown();
+        return;
+      }
+      pipe_read_pending_[b] = false;
+      grid_slot_in_use_[b] = false;
       for (int c = 0; c < kNumCameras; ++c) {
         shared_gpu_inputs_[b][c] = std::make_unique<trt::Memory<uint8_t>>();
       }
@@ -866,12 +888,31 @@ class YoloDetectNode {
         }
       }
 
-      ROS_INFO("Loaded model '%s': model=%s, task=%s, input=%dx%d(%s), engine=%s, vis_topic=%s_{1..6}",
+      ROS_INFO("Loaded model '%s': model=%s, task=%s, input=%dx%d(%s), interval=%d, engine=%s, vis_topic=%s_{1..6}",
                cfg.name.c_str(), yolo::version_name(cfg.model.version),
                yolo::task_name(cfg.model.task), slot->input_w, slot->input_h,
-               slot->input_fp16 ? "FP16" : "FP32", cfg.model.engine_file.c_str(),
-               cfg.output_topic_prefix.c_str());
+               slot->input_fp16 ? "FP16" : "FP32", cfg.infer_interval,
+               cfg.model.engine_file.c_str(), cfg.output_topic_prefix.c_str());
       slots_.push_back(std::move(slot));
+    }
+
+    // 为配置了 infer_interval > 1 的模型自动交错分配执行相位，避免多模型同时触发造成帧耗时抖动
+    int auto_phase_counter = 0;
+    for (size_t s = 0; s < slots_.size(); ++s) {
+      auto &cfg = slots_[s]->cfg;
+      if (cfg.infer_interval < 1) cfg.infer_interval = 1;
+      if (cfg.infer_interval > 1) {
+        if (cfg.infer_phase < 0) {
+          cfg.infer_phase = (auto_phase_counter++) % cfg.infer_interval;
+        } else {
+          cfg.infer_phase = ((cfg.infer_phase % cfg.infer_interval) + cfg.infer_interval) %
+                            cfg.infer_interval;
+        }
+        ROS_INFO("Staggered schedule for '%s': infer_interval=%d, infer_phase=%d",
+                 cfg.name.c_str(), cfg.infer_interval, cfg.infer_phase);
+      } else {
+        cfg.infer_phase = 0;
+      }
     }
 
     // 同分辨率、同输入精度的多个模型共享单次 GPU Letterbox 预处理结果（如 det / seg / pose 共享 640x640）
@@ -978,6 +1019,10 @@ class YoloDetectNode {
     gpu_grid_renderer_.reset();
     gpu_jpeg_decoder_.reset();
     for (int b = 0; b < kNumPipeBufs; ++b) {
+      if (pipe_read_done_ev_[b] != nullptr) {
+        cudaEventDestroy(pipe_read_done_ev_[b]);
+        pipe_read_done_ev_[b] = nullptr;
+      }
       for (int c = 0; c < kNumCameras; ++c) {
         shared_gpu_inputs_[b][c].reset();
       }
@@ -1045,6 +1090,7 @@ class YoloDetectNode {
       std::array<sensor_msgs::CompressedImageConstPtr, kNumCameras> input_images;
       std::chrono::steady_clock::time_point t_cb_start;
       int buf_idx = -1;
+      bool wait_pipe_read = false;
       {
         std::unique_lock<std::mutex> lk(pipe_mu_);
         pipe_cv_.wait(lk, [this]() { return stop_pipeline_ || (has_latest_raw_ && ready_buf_ == -1); });
@@ -1055,11 +1101,16 @@ class YoloDetectNode {
         for (int b = 0; b < kNumPipeBufs; ++b) {
           if (b != infer_buf_ && b != ready_buf_) {
             buf_idx = b;
+            wait_pipe_read = pipe_read_pending_[b];
+            pipe_read_pending_[b] = false;
             break;
           }
         }
       }
       if (buf_idx < 0) continue;
+      if (wait_pipe_read) {
+        cudaEventSynchronize(pipe_read_done_ev_[buf_idx]);
+      }
 
       const auto t_dec_start = std::chrono::steady_clock::now();
       DecodedFrameSlot &slot = pipe_slots_[buf_idx];
@@ -1201,15 +1252,74 @@ class YoloDetectNode {
       pkt.t_cb_start = frame.t_cb_start;
       pkt.all_results.resize(slots_.size());
 
+      // 提前探测各 Depth 槽位是否需要全分辨率反 Letterbox（仅订 /depth_grid 时可跳过 34.5MB 放大写）
+      std::vector<bool> slot_need_full_depth(slots_.size(), false);
+      for (size_t s = 0; s < slots_.size(); ++s) {
+        if (slots_[s]->cfg.model.task != yolo::TaskType::Depth) continue;
+        bool need_full = save_output_;
+        if (!need_full) {
+          for (int c = 0; c < kNumCameras; ++c) {
+            if (slots_[s]->depth_raw_pubs[c].getNumSubscribers() > 0 ||
+                slots_[s]->vis_pubs[c].getNumSubscribers() > 0) {
+              need_full = true;
+              break;
+            }
+          }
+        }
+        if (!need_full && static_cast<int>(s) == first_depth_slot_ && depth_grid_pub_ &&
+            depth_grid_pub_.getNumSubscribers() > 0 && !gpu_grid_renderer_) {
+          need_full = true;
+        }
+        slot_need_full_depth[s] = need_full;
+        if (serial_gpu_execution_ && slots_[s]->direct_infer) {
+          slots_[s]->direct_infer->set_depth_full_res(need_full);
+        }
+      }
+
+      // 按模型 infer_interval / infer_phase 决定本帧需要实际执行 GPU 推理的槽位
+      std::vector<bool> run_slot(slots_.size(), true);
+      for (size_t s = 0; s < slots_.size(); ++s) {
+        const auto &cfg = slots_[s]->cfg;
+        if (cfg.infer_interval <= 1) {
+          run_slot[s] = true;
+          continue;
+        }
+        bool force = !slots_[s]->has_cached_results;
+        if (!force && cfg.model.task == yolo::TaskType::Depth && slot_need_full_depth[s]) {
+          for (int c = 0; c < kNumCameras; ++c) {
+            if (c >= static_cast<int>(slots_[s]->cached_results.size()) ||
+                !slots_[s]->cached_results[c].depth ||
+                (!slots_[s]->cached_results[c].depth->gpu_data &&
+                 slots_[s]->cached_results[c].depth->data.empty())) {
+              force = true;
+              break;
+            }
+          }
+        }
+        run_slot[s] =
+            force || (static_cast<int>(infer_frame_idx_ %
+                                       static_cast<uint64_t>(cfg.infer_interval)) ==
+                      cfg.infer_phase);
+      }
+      ++infer_frame_idx_;
+
       if (serial_gpu_execution_) {
         // 单流顺序连续提交（免中间同步）：
-        // Pass 1 一次性将共享预处理 + 全部模型的 E2E CUDA Graph 连续排入 serial_infer_stream_，
+        // Pass 1 一次性将共享预处理 + 本帧激活模型的 E2E CUDA Graph 连续排入 serial_infer_stream_，
         // 消除模型间 host 同步空泡；Pass 2/3 基于各模型独立 cudaEvent 在 GPU 运行后续模型期间
         // 并行完成 Segment Stage-B 掩码排队与前序模型 CPU 解包。
         std::vector<bool> group_ok(shared_preproc_groups_.size(), false);
         std::vector<std::vector<yolo::Image>> group_imgs(shared_preproc_groups_.size());
         for (size_t g = 0; g < shared_preproc_groups_.size(); ++g) {
           const auto &grp = shared_preproc_groups_[g];
+          bool any_active = false;
+          for (size_t s : grp->slot_indices) {
+            if (run_slot[s]) {
+              any_active = true;
+              break;
+            }
+          }
+          if (!any_active) continue;
           const size_t elem_bytes = grp->is_fp16 ? 2 : 4;
           const size_t per_cam_bytes =
               static_cast<size_t>(grp->net_w) * grp->net_h * 3 * elem_bytes;
@@ -1227,9 +1337,10 @@ class YoloDetectNode {
           }
         }
 
-        // Pass 1: 连续提交全部模型（无任何中间 cudaStreamSynchronize）
+        // Pass 1: 连续提交全部本帧激活模型（无任何中间 cudaStreamSynchronize）
         std::vector<bool> enqueued(slots_.size(), false);
         for (size_t s = 0; s < slots_.size(); ++s) {
+          if (!run_slot[s]) continue;
           const int gidx = slots_[s]->shared_group_idx;
           const auto &inputs =
               (gidx >= 0 && group_ok[static_cast<size_t>(gidx)]) ? group_imgs[static_cast<size_t>(gidx)]
@@ -1263,6 +1374,12 @@ class YoloDetectNode {
         }
 
         for (size_t s = 0; s < slots_.size(); ++s) {
+          if (!run_slot[s] && slots_[s]->has_cached_results) {
+            pkt.all_results[s] = slots_[s]->cached_results;
+          } else if (slots_[s]->cfg.infer_interval > 1) {
+            slots_[s]->cached_results = pkt.all_results[s];
+            slots_[s]->has_cached_results = true;
+          }
           if (pkt.all_results[s].size() < static_cast<size_t>(kNumCameras)) {
             pkt.all_results[s].resize(kNumCameras);
           }
@@ -1271,11 +1388,19 @@ class YoloDetectNode {
         // 多流并发派发：独享尺寸模型立即启动，同尺寸模型共享单次 GPU 预处理
         std::vector<std::vector<std::shared_future<yolo::FrameResult>>> all_futures(slots_.size());
         for (size_t s = 0; s < slots_.size(); ++s) {
-          if (slots_[s]->shared_group_idx < 0) {
+          if (run_slot[s] && slots_[s]->shared_group_idx < 0) {
             all_futures[s] = slots_[s]->cpm.commits(frame.yoloimages);
           }
         }
         for (const auto &grp : shared_preproc_groups_) {
+          bool any_active = false;
+          for (size_t s : grp->slot_indices) {
+            if (run_slot[s]) {
+              any_active = true;
+              break;
+            }
+          }
+          if (!any_active) continue;
           const size_t elem_bytes = grp->is_fp16 ? 2 : 4;
           const size_t per_cam_bytes =
               static_cast<size_t>(grp->net_w) * grp->net_h * 3 * elem_bytes;
@@ -1292,26 +1417,36 @@ class YoloDetectNode {
                   frame.yoloimages[c].height, frame.yoloimages[c].gpu_bgrptr));
             }
             for (size_t s : grp->slot_indices) {
+              if (!run_slot[s]) continue;
               cudaStreamWaitEvent(slots_[s]->stream, grp->done_event, 0);
               all_futures[s] = slots_[s]->cpm.commits(shared_imgs);
             }
           } else {
             for (size_t s : grp->slot_indices) {
+              if (!run_slot[s]) continue;
               all_futures[s] = slots_[s]->cpm.commits(frame.yoloimages);
             }
           }
         }
         for (size_t s = 0; s < slots_.size(); ++s) {
+          if (!run_slot[s] && slots_[s]->has_cached_results) {
+            pkt.all_results[s] = slots_[s]->cached_results;
+            continue;
+          }
           pkt.all_results[s].reserve(kNumCameras);
           for (int c = 0; c < kNumCameras; ++c) {
             pkt.all_results[s].push_back(all_futures[s][c].get());
+          }
+          if (slots_[s]->cfg.infer_interval > 1) {
+            slots_[s]->cached_results = pkt.all_results[s];
+            slots_[s]->has_cached_results = true;
           }
         }
       }
       const auto t_inferred = std::chrono::steady_clock::now();
       pkt.infer_ms = elapsed_ms(t_infer_start, t_inferred);
 
-      // 在释放显存缓冲前完成所有 GPU 拼图与按需懒拷贝，使 VisPacket 完全脱离显存生命周期
+      // 异步零中间同步 GPU 拼图（单流下直接排入 serial_infer_stream_，免去两次阻塞同步与 4.66MB CPU memcpy）
       pkt.need_combined_grid =
           combine_overlay_ && combined_grid_pub_ && combined_grid_pub_.getNumSubscribers() > 0;
       pkt.need_depth_grid =
@@ -1319,66 +1454,146 @@ class YoloDetectNode {
       const bool use_gpu_combined_grid = pkt.need_combined_grid && gpu_grid_renderer_ != nullptr;
       const bool use_gpu_depth_grid = pkt.need_depth_grid && gpu_grid_renderer_ != nullptr;
 
-      if (use_gpu_combined_grid) {
-        std::vector<yolo::GridMaskOverlay> grid_masks;
-        for (size_t s = 0; s < slots_.size(); ++s) {
-          if (slots_[s]->cfg.model.task == yolo::TaskType::Depth) continue;
-          const auto &opts = slots_[s]->cfg.vis;
-          const uint8_t thresh_u8 =
-              static_cast<uint8_t>(std::max(0.0f, std::min(255.0f, opts.mask_threshold * 255.0f)));
-          const uint8_t alpha_u8 = static_cast<uint8_t>(
-              std::max(0.0f, std::min(255.0f, opts.mask_alpha * 256.0f + 0.5f)));
-          for (int c = 0; c < kNumCameras; ++c) {
-            for (const auto &obj : pkt.all_results[s][c].objects) {
-              if (!obj.mask || obj.mask->width <= 0 || obj.mask->height <= 0 ||
-                  obj.mask->data.empty()) {
-                continue;
+      bool mark_pipe_read_event = false;
+      cudaStream_t grid_stream = serial_gpu_execution_ ? serial_infer_stream_ : vis_stream_;
+
+      if (use_gpu_combined_grid || use_gpu_depth_grid) {
+        int grid_slot = -1;
+        {
+          std::unique_lock<std::mutex> lk(vis_mu_);
+          vis_cv_.wait(lk, [&]() {
+            if (stop_vis_) return true;
+            const int nslots = std::min(kNumPipeBufs, gpu_grid_renderer_->num_grid_slots());
+            for (int k = 0; k < nslots; ++k) {
+              int idx = (next_grid_slot_ + k) % nslots;
+              if (!grid_slot_in_use_[idx]) {
+                grid_slot = idx;
+                grid_slot_in_use_[idx] = true;
+                next_grid_slot_ = (idx + 1) % nslots;
+                return true;
               }
-              uint8_t b, g, r;
-              std::tie(b, g, r) = random_color(obj.class_label);
-              yolo::GridMaskOverlay gm;
-              gm.cam_index = c;
-              gm.src_w = pkt.src_w[c];
-              gm.src_h = pkt.src_h[c];
-              gm.roi_l = obj.mask->left;
-              gm.roi_t = obj.mask->top;
-              gm.roi_r = obj.mask->right;
-              gm.roi_b = obj.mask->bottom;
-              gm.mask_w = obj.mask->width;
-              gm.mask_h = obj.mask->height;
-              gm.mask_data = obj.mask->data.data();
-              gm.b = b;
-              gm.g = g;
-              gm.r = r;
-              gm.threshold_u8 = thresh_u8;
-              gm.alpha_u8 = alpha_u8;
-              grid_masks.push_back(gm);
+            }
+            return false;
+          });
+        }
+
+        if (grid_slot >= 0) {
+          bool any_enqueued = false;
+          if (use_gpu_combined_grid) {
+            std::vector<yolo::GridMaskOverlay> grid_masks;
+            for (size_t s = 0; s < slots_.size(); ++s) {
+              if (slots_[s]->cfg.model.task == yolo::TaskType::Depth) continue;
+              const auto &opts = slots_[s]->cfg.vis;
+              const uint8_t thresh_u8 = static_cast<uint8_t>(
+                  std::max(0.0f, std::min(255.0f, opts.mask_threshold * 255.0f)));
+              const uint8_t alpha_u8 = static_cast<uint8_t>(
+                  std::max(0.0f, std::min(255.0f, opts.mask_alpha * 256.0f + 0.5f)));
+              for (int c = 0; c < kNumCameras; ++c) {
+                for (const auto &obj : pkt.all_results[s][c].objects) {
+                  if (!obj.mask || obj.mask->width <= 0 || obj.mask->height <= 0 ||
+                      obj.mask->data.empty()) {
+                    continue;
+                  }
+                  uint8_t b, g, r;
+                  std::tie(b, g, r) = random_color(obj.class_label);
+                  yolo::GridMaskOverlay gm;
+                  gm.cam_index = c;
+                  gm.src_w = pkt.src_w[c];
+                  gm.src_h = pkt.src_h[c];
+                  gm.roi_l = obj.mask->left;
+                  gm.roi_t = obj.mask->top;
+                  gm.roi_r = obj.mask->right;
+                  gm.roi_b = obj.mask->bottom;
+                  gm.mask_w = obj.mask->width;
+                  gm.mask_h = obj.mask->height;
+                  gm.mask_data = obj.mask->data.data();
+                  gm.b = b;
+                  gm.g = g;
+                  gm.r = r;
+                  gm.threshold_u8 = thresh_u8;
+                  gm.alpha_u8 = alpha_u8;
+                  grid_masks.push_back(gm);
+                }
+              }
+            }
+            if (gpu_grid_renderer_->enqueue_bgr_grid(grid_slot, frame.yoloimages, grid_masks,
+                                                     kGridCols, kGridRows, kGridTileW, kGridTileH,
+                                                     grid_stream)) {
+              pkt.has_gpu_combined_grid = true;
+              pkt.async_has_bgr_grid = true;
+              any_enqueued = true;
+              mark_pipe_read_event = true;
             }
           }
-        }
-        pkt.combined_grid_bgr.create(kGridRows * kGridTileH, kGridCols * kGridTileW, CV_8UC3);
-        pkt.has_gpu_combined_grid = gpu_grid_renderer_->render_bgr_grid(
-            frame.yoloimages, grid_masks, kGridCols, kGridRows, kGridTileW, kGridTileH,
-            pkt.combined_grid_bgr.data, vis_stream_);
-      }
 
-      if (use_gpu_depth_grid) {
-        std::vector<const float *> gpu_depths(kNumCameras, nullptr);
-        std::vector<int> src_w(kNumCameras, 0);
-        std::vector<int> src_h(kNumCameras, 0);
-        for (int c = 0; c < kNumCameras; ++c) {
-          const auto &dep = pkt.all_results[first_depth_slot_][c].depth;
-          if (dep && dep->gpu_data && dep->width > 0 && dep->height > 0) {
-            gpu_depths[c] = dep->gpu_data;
-            src_w[c] = dep->width;
-            src_h[c] = dep->height;
+          if (use_gpu_depth_grid) {
+            bool has_any_raw = false;
+            std::vector<yolo::RawDepthGridInput> raw_depths(kNumCameras);
+            for (int c = 0; c < kNumCameras; ++c) {
+              const auto &dep = pkt.all_results[first_depth_slot_][c].depth;
+              if (dep && dep->raw_gpu_data && dep->raw_width > 0 && dep->raw_height > 0 &&
+                  dep->net_width > 0 && dep->net_height > 0 && dep->width > 0 && dep->height > 0) {
+                raw_depths[c].raw_gpu_data = dep->raw_gpu_data;
+                raw_depths[c].raw_w = dep->raw_width;
+                raw_depths[c].raw_h = dep->raw_height;
+                raw_depths[c].net_w = dep->net_width;
+                raw_depths[c].net_h = dep->net_height;
+                raw_depths[c].src_w = dep->width;
+                raw_depths[c].src_h = dep->height;
+                std::memcpy(raw_depths[c].i2d, dep->i2d, sizeof(raw_depths[c].i2d));
+                has_any_raw = true;
+              }
+            }
+            const auto &dopts = slots_[first_depth_slot_]->cfg.vis;
+            bool depth_ok = false;
+            if (has_any_raw) {
+              depth_ok = gpu_grid_renderer_->enqueue_depth_grid_raw(
+                  grid_slot, raw_depths, dopts.depth_min, dopts.depth_max, kGridCols, kGridRows,
+                  kGridTileW, kGridTileH, grid_stream);
+            } else {
+              std::vector<const float *> gpu_depths(kNumCameras, nullptr);
+              std::vector<int> src_w(kNumCameras, 0);
+              std::vector<int> src_h(kNumCameras, 0);
+              for (int c = 0; c < kNumCameras; ++c) {
+                const auto &dep = pkt.all_results[first_depth_slot_][c].depth;
+                if (dep && dep->gpu_data && dep->width > 0 && dep->height > 0) {
+                  gpu_depths[c] = dep->gpu_data;
+                  src_w[c] = dep->width;
+                  src_h[c] = dep->height;
+                }
+              }
+              depth_ok = gpu_grid_renderer_->enqueue_depth_grid(
+                  grid_slot, gpu_depths, src_w, src_h, dopts.depth_min, dopts.depth_max, kGridCols,
+                  kGridRows, kGridTileW, kGridTileH, grid_stream);
+            }
+            if (depth_ok) {
+              pkt.has_gpu_depth_grid = true;
+              pkt.async_has_depth_grid = true;
+              any_enqueued = true;
+            }
+          }
+
+          if (any_enqueued && gpu_grid_renderer_->record_grid_slot(grid_slot, grid_stream)) {
+            if (mark_pipe_read_event) {
+              cudaEventRecord(pipe_read_done_ev_[my_buf], grid_stream);
+            }
+            if (!serial_gpu_execution_) {
+              // 多流模式下确保下一帧 Depth 覆写前完成本次 Depth Grid 读取
+              gpu_grid_renderer_->sync_grid_slot(grid_slot);
+              mark_pipe_read_event = false;
+            }
+            pkt.async_grid_slot = grid_slot;
+          } else {
+            std::lock_guard<std::mutex> lk(vis_mu_);
+            grid_slot_in_use_[grid_slot] = false;
+            vis_cv_.notify_all();
+            pkt.has_gpu_combined_grid = false;
+            pkt.has_gpu_depth_grid = false;
+            pkt.async_has_bgr_grid = false;
+            pkt.async_has_depth_grid = false;
+            mark_pipe_read_event = false;
           }
         }
-        const auto &dopts = slots_[first_depth_slot_]->cfg.vis;
-        pkt.depth_grid_bgr.create(kGridRows * kGridTileH, kGridCols * kGridTileW, CV_8UC3);
-        pkt.has_gpu_depth_grid = gpu_grid_renderer_->render_depth_grid(
-            gpu_depths, src_w, src_h, dopts.depth_min, dopts.depth_max, kGridCols, kGridRows,
-            kGridTileW, kGridTileH, pkt.depth_grid_bgr.data, vis_stream_);
       }
 
       // 仅当有全尺寸单路订阅或落盘需求时才按需 D2H 拷贝对应相机的原图与深度图
@@ -1438,16 +1653,30 @@ class YoloDetectNode {
       // 立即释放显存槽并移交 Stage 3，Stage 2 马上投入下一帧推理
       {
         std::lock_guard<std::mutex> lk(pipe_mu_);
+        if (mark_pipe_read_event) {
+          pipe_read_pending_[my_buf] = true;
+        }
         infer_buf_ = -1;
       }
+      std::vector<int> dropped_grid_slots;
       {
         std::lock_guard<std::mutex> lk(vis_mu_);
         while (vis_queue_.size() >= 2) {
+          if (vis_queue_.front().async_grid_slot >= 0) {
+            dropped_grid_slots.push_back(vis_queue_.front().async_grid_slot);
+          }
           vis_queue_.pop_front();
         }
         vis_queue_.push_back(std::move(pkt));
       }
-      vis_cv_.notify_one();
+      if (!dropped_grid_slots.empty()) {
+        for (int ds : dropped_grid_slots) {
+          if (gpu_grid_renderer_) gpu_grid_renderer_->sync_grid_slot(ds);
+        }
+        std::lock_guard<std::mutex> lk(vis_mu_);
+        for (int ds : dropped_grid_slots) grid_slot_in_use_[ds] = false;
+      }
+      vis_cv_.notify_all();
     }
   }
 
@@ -1611,11 +1840,25 @@ class YoloDetectNode {
         }
       }
 
+      // 若使用异步 GPU 拼图槽位，在此阻塞等待其完成事件（0% CPU 自旋），零拷贝直接绘制与发布
+      if (pkt.async_grid_slot >= 0 && gpu_grid_renderer_) {
+        if (!gpu_grid_renderer_->sync_grid_slot(pkt.async_grid_slot)) {
+          pkt.async_has_bgr_grid = false;
+          pkt.async_has_depth_grid = false;
+        }
+      }
+
       // 发布 3x2 六路叠加拼图（GPU 已完成原图缩略 + 掩码混合，CPU 仅绘制细框/骨架/文字标签）
       if (pkt.need_combined_grid) {
         cv::Mat grid;
-        if (pkt.has_gpu_combined_grid && !pkt.combined_grid_bgr.empty()) {
+        if (pkt.async_grid_slot >= 0 && pkt.async_has_bgr_grid && gpu_grid_renderer_ &&
+            gpu_grid_renderer_->pinned_bgr_grid(pkt.async_grid_slot) != nullptr) {
+          grid = cv::Mat(kGridRows * kGridTileH, kGridCols * kGridTileW, CV_8UC3,
+                         gpu_grid_renderer_->pinned_bgr_grid(pkt.async_grid_slot));
+        } else if (pkt.has_gpu_combined_grid && !pkt.combined_grid_bgr.empty()) {
           grid = std::move(pkt.combined_grid_bgr);
+        }
+        if (!grid.empty()) {
           for (int c = 0; c < kNumCameras; ++c) {
             if (pkt.src_w[c] <= 0 || pkt.src_h[c] <= 0) continue;
             int row = c / kGridCols;
@@ -1642,8 +1885,14 @@ class YoloDetectNode {
       // 发布 3x2 六路深度伪彩拼图（GPU 已完成缩略 + Min/Max + Turbo LUT，CPU 仅加标题栏）
       if (pkt.need_depth_grid) {
         cv::Mat grid;
-        if (pkt.has_gpu_depth_grid && !pkt.depth_grid_bgr.empty()) {
+        if (pkt.async_grid_slot >= 0 && pkt.async_has_depth_grid && gpu_grid_renderer_ &&
+            gpu_grid_renderer_->pinned_depth_grid(pkt.async_grid_slot) != nullptr) {
+          grid = cv::Mat(kGridRows * kGridTileH, kGridCols * kGridTileW, CV_8UC3,
+                         gpu_grid_renderer_->pinned_depth_grid(pkt.async_grid_slot));
+        } else if (pkt.has_gpu_depth_grid && !pkt.depth_grid_bgr.empty()) {
           grid = std::move(pkt.depth_grid_bgr);
+        }
+        if (!grid.empty()) {
           draw_grid_chrome(grid);
         } else {
           grid = build_camera_grid(depth_grid_frames);
@@ -1651,6 +1900,12 @@ class YoloDetectNode {
         depth_grid_pub_.publish(
             cv_bridge::CvImage(pkt.headers[0], sensor_msgs::image_encodings::BGR8, grid)
                 .toImageMsg());
+      }
+
+      if (pkt.async_grid_slot >= 0) {
+        std::lock_guard<std::mutex> lk(vis_mu_);
+        grid_slot_in_use_[pkt.async_grid_slot] = false;
+        vis_cv_.notify_all();
       }
 
       const auto t_done = std::chrono::steady_clock::now();
@@ -1718,6 +1973,9 @@ class YoloDetectNode {
   bool has_latest_raw_ = false;
   int ready_buf_ = -1;
   int infer_buf_ = -1;
+  std::array<cudaEvent_t, kNumPipeBufs> pipe_read_done_ev_{nullptr, nullptr, nullptr};
+  std::array<bool, kNumPipeBufs> pipe_read_pending_{false, false, false};
+  uint64_t infer_frame_idx_ = 0;
   bool stop_pipeline_ = false;
   std::atomic<uint64_t> dropped_decode_frames_{0};
   std::thread decode_thread_;
@@ -1725,6 +1983,8 @@ class YoloDetectNode {
 
   std::mutex vis_mu_;
   std::condition_variable vis_cv_;
+  std::array<bool, kNumPipeBufs> grid_slot_in_use_{false, false, false};
+  int next_grid_slot_ = 0;
   std::deque<VisPacket> vis_queue_;
   bool stop_vis_ = false;
   std::thread vis_thread_;

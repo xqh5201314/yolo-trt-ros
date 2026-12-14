@@ -7,7 +7,7 @@
 ## 核心特性
 
 - **极简 6 文件扁平架构（零子目录）**：
-  - 核心推理库与 ROS 节点全部收口为 6 个扁平文件（~5,930 行），对外仅暴露单一公开头文件 [`src/yolo.hpp`](src/yolo.hpp)（237 行，`ModelConfig` 仅 7 个字段，内置 `ITaskInfer` 同步与 3-Pass 异步流水线接口、`IGpuJpegDecoder`、`IGpuGridRenderer`、`preprocess_batch_gpu` 统一接口），只认标准 Ultralytics YOLO 官方格式，阅读、集成与二次开发零心智负担。
+  - 核心推理库与 ROS 节点全部收口为 6 个扁平文件（~6,585 行），对外仅暴露单一公开头文件 [`src/yolo.hpp`](src/yolo.hpp)（323 行，`ModelConfig` 仅 7 个字段，内置 `ITaskInfer` 同步与 3-Pass 异步流水线接口、`IGpuJpegDecoder`、3-Slot 异步零拷贝 `IGpuGridRenderer`、`preprocess_batch_gpu` 统一接口），只认标准 Ultralytics YOLO 官方格式，阅读、集成与二次开发零心智负担。
 - **TensorRT 8 & TensorRT 10 双版本统一封装 + 维度脏标记缓存**：
   - 在 [`src/infer.hpp`](src/infer.hpp) / [`src/infer.cu`](src/infer.cu) 中通过编译宏自动切换 TRT 8（`enqueueV2` / Binding API）与 TRT 10（`enqueueV3` / IOTensor API），内置头文件版本 `static_assert` 强校验；CUDA 11.8+/12.x 自动编入原生 Ada `sm_89` 架构（CUDA 11.6 自动回退 `sm_86`）。
   - `InferImpl` 内置 `is_input` / `static_dims` / `run_dims` 脏标记缓存，稳态 Batch 不变时零开销跳过 `setInputShape`/`getTensorShape` 重复调用。
@@ -31,11 +31,12 @@
   - **输出布局自动识别**：原生未转置 `[B, C, N]` 与转置后 `[B, N, C]` 均零配置自动识别推理。
   - **Segment 双输出按张量秩自动绑定 & 单核批量掩码解码**：自动区分 3D `det` + 4D `proto`，屏蔽 TRT 8 与 TRT 10 输出绑定顺序相反的差异；使用单次 3D 核函数 `decode_batch_masks_kernel` 并发解码全部实例 ROI 掩码。
   - **GPU 并行 NMS & 单核计数清零**：内置 AABB FastNMS、无分支高斯协方差 ProbIoU 旋转 NMS，以及图内捕获友好的单核 `reset_boxarray_counts_kernel`。
-  - **Depth 单核 3D 反 Letterbox 还原 & 懒拷贝**：`unletterbox_depth_batch_kernel` 单次发射即可裁除 6 路灰边并无畸变还原原始分辨率米制深度图（对比 PyTorch 参考均值误差 `< 0.01 m`）；支持 `ModelConfig::depth_host_copy = false` 将原始深度保留在显存，仅当订阅 `depth_raw` 时懒拷贝到 CPU。
-  - **GPU 6 路 3×2 拼图 / Segment 掩码混合 / Depth Turbo LUT 伪彩渲染**：通过 `yolo::create_gpu_grid_renderer()` 直接在 GPU 完成 6 路区域缩略拼图、Segment 掩码融合、每路深度 Min/Max 归一化与常量内存 Turbo LUT 着色，仅回传紧凑拼图（`960×810`）给 CPU 绘制细框/骨架/标签。
-- **单流免中间同步连续提交 & BlockingSync 极低 CPU 调度**：
+  - **Depth 按需零上采样直渲染 & 单核 3D 反 Letterbox 还原**：提供 `ITaskInfer::set_depth_full_res(bool)` 动态切换——仅订阅 `/depth_grid` 时直接通过单次 3D 核 `downsample_raw_depth_and_minmax_kernel`（`110 µs`）从 `768×768` 原始深度张量去 letterbox 并下采样拼图，彻底跳过 `unletterbox_depth_batch_kernel`（免 `364 µs` 计算与 `34.56 MB` 显存写入）；当有订阅者接入 `/depth_raw` 或 `/depth_vis` 时通过 E2E CUDA Graph 自动无感切回全分辨率 `unletterbox_depth_batch_kernel`（对比 PyTorch 参考均值误差 `< 0.01 m`，`depth_host_copy = false` 懒拷贝）。
+  - **Pose 关键点 D2H 拷贝收紧**：按 `min(kMaxImageBoxes, num_anchors)` 自动收紧每帧关键点 D2H 拷贝上限（`YOLO26-Pose` 从 `1024 → 300`，拷贝量 **`-70.7%`**）。
+  - **异步 3-Slot 零拷贝 GPU 6 路 3×2 拼图 / Segment 掩码混合 / Depth Turbo LUT 伪彩渲染**：`yolo::create_gpu_grid_renderer()` 内置 3 组独立 GPU/Pinned 槽位与 `cudaEventBlockingSync` 事件，直接合流到单流推理流尾部异步入队并由 Stage 3 零拷贝 `cv::Mat` 包装发布（BGR→Depth Grid 间隔 `805 → 10.8 µs`，帧尾到下帧预处理间隔 `332 → 15.5 µs`，Stage 2 `gpu_vis` 降至 `0.1 ~ 0.2 ms`）。
+- **单流免中间同步连续提交、自动错帧调度 & BlockingSync 极低 CPU 调度**：
   - 默认启用 **`serial_gpu_execution: true`**（单流顺序执行）与 **`cudaDeviceScheduleBlockingSync` + `cudaEventBlockingSync`** 双阻塞同步：彻底消除多流并发造成的 24 MB L2 缓存冲刷（2.5× 饱和吞吐 **`+11% ~ +25%`**），同时根除同步忙等自旋，5 模型满载下整个 ROS 节点 CPU 占用仅 **`0.43` 核**（`-91%`）。
-  - `ITaskInfer` 提供 `enqueue_forwards()` / `prepare_stage2()` / `collect_forwards()` 异步 3-Pass 接口：单流一次性连续入队全部 5 个整图 E2E CUDA Graph（帧内模型间空泡压至 **`0.015 ms` / 15 µs**，整图 GPU Busy 达 **`95.37%`**），前序模型 CPU 解包与 `Segment` 掩码排队完全重叠在后续模型 GPU 计算期间；亦可设 `serial_gpu_execution: false` 回切独立 `cpm::Instance`（[`src/cpm.hpp`](src/cpm.hpp)）多流并发模式。
+  - `ITaskInfer` 提供 `enqueue_forwards()` / `prepare_stage2()` / `collect_forwards()` 异步 3-Pass 接口：单流一次性连续入队全部 5 个整图 E2E CUDA Graph 与异步 Grid 渲染（帧内模型间空泡 **`15.5 µs`**，整图 GPU Busy **`95.37%`**），前序模型 CPU 解包与 `Segment` 掩码排队完全重叠在后续模型 GPU 计算期间；支持按模型配置 **`infer_interval` / `infer_phase`**（对 OBB/Depth 等慢变任务可一键设 `2` 自动错帧复用缓存，无损提速 **`+49.3%`**）；亦可设 `serial_gpu_execution: false` 回切独立 `cpm::Instance`（[`src/cpm.hpp`](src/cpm.hpp)）多流并发模式。
   - 内置 CUDA Event 分阶段计时，不引入额外流同步，直接通过 `ITaskInfer::last_timing()` 获取 `preprocess_ms`、`infer_ms`、`postprocess_ms`、`total_ms`。
 
 ---
@@ -44,14 +45,14 @@
 
 ```text
 ├── docs/
-│   └── PERFORMANCE.md # 完整性能优化历程与每一步量化提升报告（Stage 0 → Stage 6，含 xprobe 实证）
+│   └── PERFORMANCE.md # 完整性能优化历程与每一步量化提升报告（Stage 0 → Stage 7，含 xprobe 与引擎实证）
 └── src/
     ├── infer.hpp      # TensorRT 8/10 统一推理接口（含 forward_direct）、Memory<T> 增长缓存、Timer 与 CUDA Graph 控制
     ├── infer.cu       # TensorRT 8/10 实现 + set_run_dims/run_dims 脏标记缓存 + Plan-A CUDA Graph 捕获/回放
     ├── cpm.hpp        # 线程安全生产者-消费者异步合批框架（多流并发可选模式）
-    ├── yolo.hpp       # 唯一公开头文件（5 任务同步/3-Pass 异步 API、FP16/FP32 探测、共享预处理、GPU 解码与拼图接口）
-    ├── yolo.cu        # 全套 CUDA 算子（6 通道 nvJPEG、FP16/FP32 融合 Letterbox、整图 E2E Graph、BlockingSync Event、NMS、批量掩码、3D Depth 还原、GPU 拼图/Turbo LUT）
-    └── detect.cpp     # ROS 1 6 路环视主节点（BlockingSync + 三阶段三缓冲异步流水线 + 单流 3-Pass 零空泡连续提交 + 共享预处理组 + 按需可视化）
+    ├── yolo.hpp       # 唯一公开头文件（5 任务同步/3-Pass 异步 API、FP16/FP32 探测、共享预处理、GPU 解码与 3-Slot 异步拼图接口）
+    ├── yolo.cu        # 全套 CUDA 算子（6 通道 nvJPEG、FP16/FP32 融合 Letterbox、整图 E2E Graph、BlockingSync Event、NMS、Pose D2H 收紧、批量掩码、按需零上采样 Depth Grid 与 3-Slot 异步拼图/Turbo LUT）
+    └── detect.cpp     # ROS 1 6 路环视主节点（BlockingSync + 三阶段三缓冲异步流水线 + 单流 3-Pass 零空泡连续提交 + 异步零拷贝 Grid + 动态 Depth 全分辨率切换 + 按模型 infer_interval/infer_phase 自动错帧调度）
 ```
 
 ---
@@ -159,7 +160,7 @@ auto grid_ren = yolo::create_gpu_grid_renderer();
 
 ## 实机性能测试
 
-> 完整 **7 阶段优化历程（Stage 0 → Stage 6）**、每一步量化提速幅度、`xprobe` 硬件级剖析证据及 55W 功耗墙瓶颈分析请参阅 **[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md)**。
+> 完整 **8 阶段优化历程（Stage 0 → Stage 7）**、每一步量化提速幅度、`xprobe` 硬件级剖析证据、`optLevel=5`/INT8 校准实证及功耗墙分析请参阅 **[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md)**。
 
 测试硬件：**NVIDIA GeForce RTX 4060 Laptop GPU（55W TDP 功耗墙，Ada `sm_89`）**；所有引擎均为 **动态 Batch (`1..6`) FP16**；CUDA Event 分阶段计时，全部 10 个核心模型（含五大任务）在 TRT 8.6.1.6 与 TRT 10.10.0.31 上均达到 **100% 比特级一致**（`depth_mae = 0.000000 m`），启用 `FP16-IO` 后对比 `FP32-IO` 深度均值误差仅 **`0.00 ~ 0.01 m`**。
 
@@ -194,5 +195,6 @@ auto grid_ren = yolo::create_gpu_grid_renderer();
 | **CUDA v3 饱和压测（5 流并发 + `sm_89` + 共享预处理 + E2E Graph + `FP16-IO`，`CPUx6+DMA`）** | `5.3 ~ 10.4 ms` | `57.4 ~ 59.2 ms` | GPU `1.2 ~ 2.0 ms` + CPU `1.8 ~ 2.4 ms` | TRT10 持续 `15.58` / TRT8 `14.94 fps`（峰值容量 `16.9~17.0 fps`） |
 | **CUDA v4 饱和压测（`BlockingSync` + 单流去 L2 冲刷 + `set_run_dims` 缓存 + 3-Pass 零中间同步）** | **`nvJPEGx6` `4.5 ~ 6.8 ms`**（CPU 仅 **`0.43` 核**） | **`50.3 ~ 52.5 ms`**（模型间空泡 **`0.015 ms`**） | GPU `1.4 ~ 2.3 ms` + CPU `1.7 ~ 2.9 ms` | TRT10 最高 **`17.99 fps`** / TRT8 最高 **`18.15 fps`**（稳态 **`18.5 ~ 19.6 fps`**，容量 **`20.3 ~ 20.5 fps`**，GPU Busy **`95.37%`**） |
 | **CUDA v4 全量 42 路全尺寸 ROS 话题并发（1× bag，`nvJPEGx6` + 单流零空泡）** | `nvJPEGx6` | 5 模型整图 E2E Graph | 全 42 路含 6 路 `32FC1` 深度 | **TRT10 `9.2 ~ 9.3 fps`**（`depth_raw 8.9 fps`）；**TRT8 `9.2 ~ 9.4 fps`**（`depth_raw 8.1 fps`），较 v3 再提 **`+11% ~ +14%`** |
+| **CUDA v5 帧尾零空泡 + 按需直渲染 + 自动错帧（Stage 7，全套 TRT10/TRT8 验证通过）** | `nvJPEGx6`（事件保护零拷贝） | 省去 `unletterbox_depth`（`43→0` 发射）；Pose D2H `-70.7%` | **Stage 2 `gpu_vis` `0.1 ~ 0.2 ms`（`-92%`）**；免 `2×2.33 MB` CPU 拷贝 | Grid 间空泡 **`805 → 10.8 µs`（`-98.7%`）**、帧间空泡 **`332 → 15.5 µs`（`-95.3%`）**；可选 `OBB/Depth` `infer_interval=2` 无损错帧再提 **`+49.3%`** |
 
-> **功耗墙说明**：经过 Stage 6（`xprobe` 剖析驱动的 `BlockingSync` + 单流去 L2 冲刷 + 3-Pass 零空泡提交），整图 GPU Busy 已达 **`95.37%`**、进程 CPU 压至 **`0.43` 核**，在 55W TDP 笔记本 GPU 上已彻底逼近硬件算力天花板（5 模型 × 6 路 ≈ **540 次/秒推理**）；若需进一步突破 55W 功耗上限，可启用 **INT8 量化**、**按任务差异化降频/下调 OBB & Depth 分辨率**，或部署至更高 TDP 桌面级/车载 GPU。
+> **功耗墙与默认配置说明**：经过 Stage 6 → Stage 7，软件侧（CPU、驱动同步、L2 缓存争抢、帧内与帧尾同步空泡、显存拷贝）已压至极限（进程总 CPU `0.43` 核、帧内/帧尾空泡 `10.8 ~ 15.5 µs`、Stage 2 `gpu_vis` `0.1 ~ 0.2 ms`）。默认采用 **A 档（全 `FP16-IO` + 全帧率 `infer_interval: 1` + Stage 7 全套无损优化）**；如需在不换卡前提下进一步提升吞吐，可在 YAML 中为 `obb`/`depth` 设置 `infer_interval: 2`（C 档无损错帧 **`+49.3%`**），或参考 [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) 中的 INT8 混合精度实测结论与高 TDP GPU 部署建议。
