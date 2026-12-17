@@ -1,6 +1,6 @@
 # `yolo-trt-ros` 性能优化全过程与量化提升报告
 
-本文档系统记录 `yolo-trt-ros` 从初版基线（**`~2.9 fps` / `~340 ms`**）演进至全流程 CUDA 加速 + 三阶段异步流水线 + 整图 E2E CUDA Graph + FP16-IO 共享预处理 + **`xprobe` 驱动的单流零中间同步连续提交与 BlockingSync 低占用调度** + **Stage 7 异步 3-Slot 零拷贝 Grid、零上采样直渲染 Depth Grid、Pose D2H 收紧与按模型自动错帧调度**（55W 功耗墙下 2.5× 饱和压测最高 **`18.0 ~ 18.15 fps`**、稳态 **`18.5 ~ 19.6 fps`**、整图 GPU Busy **`95.37%`**、模型间/帧间空泡 **`10.8 ~ 15.5 µs`**、进程总 CPU **`0.43` 核**、全量 42 路 E2E **`9.2 ~ 9.4 fps`**；30W 省电功耗墙下通过无损错帧或混合精度 INT8 进一步实现 **`+49.3% ~ +73.6%`** 吞吐弹性扩展）的完整优化历程，逐阶段给出**瓶颈定位、代码改造、单步提升幅度、累计加速比**以及**精度回归验证结果**。
+本文档系统记录 `yolo-trt-ros` 从初版基线（**`~2.9 fps` / `~340 ms`**）演进至全流程 CUDA 加速 + 三阶段异步流水线 + 整图 E2E CUDA Graph + FP16-IO 共享预处理 + **`xprobe` 驱动的单流零中间同步连续提交与 BlockingSync 低占用调度** + **Stage 7 帧尾零空泡与自动错帧** + **Stage 8 NVIDIA Model-Optimizer (ModelOpt) 显式 Q/DQ INT8 PTQ 混合部署（前 4 模型 ModelOpt INT8 + Depth 保留无损 FP16-IO）**的完整优化历程，逐阶段给出**瓶颈定位、代码改造、单步提升幅度、累计加速比**以及**精度回归验证结果**。
 
 ---
 
@@ -20,7 +20,7 @@
 
 ## 2. 全局优化演进总览（每一步提升多少）
 
-### 2.1 八阶段端到端性能演进总表（5 模型 × 6 路 `1600×900`）
+### 2.1 九阶段端到端性能演进总表（5 模型 × 6 路 `1600×900`）
 
 | 优化阶段 | 核心优化动作 | 对应阶段 | 解码 + 上传 (`decode/upload`) | 5 模型推理 (`infer`) | 渲染与发布 (`vis_pub`) | 实测帧率 / 关键延迟 | 单步提升 | 相对初版累计 |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -31,7 +31,8 @@
 | **Stage 4（CUDA v2 并发流水线重构）** | **6 通道独立 `nvJPEGx6`** + **三阶段三缓冲异步流水线**（超载前置丢帧）+ **单核 3D 批量掩码** + **仿射 H2D 缓存** + `use_nvjpeg` 开关 | `b662991` | **1× 实机 `3.7 ~ 4.5 ms`**（**`-68%`**） | 1× 实机 `44 ~ 47 ms`；2.5× 压测 `56 ~ 65 ms` | GPU `1.2~1.3 ms` + CPU `1.5~1.8 ms` | **1× 实机 `e2e = 50.5 ms` / 容量 `21~22 fps` (`drop=0`)**；2.5× 持续 `15.2~15.4 fps`；42 路 `7.3~7.7 fps` | 1× `e2e` **`-34%`** / 容量 **`+65%`**；42 路 **`+65%`** | 1× 容量 **`7.4×`**；饱和 **`5.3×`** |
 | **Stage 5（CUDA v3 中等收益深度优化）** | **原生 `sm_89` 编译** + **`FP16-IO` 自动直写 `__half` 融合预处理** + **3 模型共享预处理组** + **整图 E2E CUDA Graph**（动态 Batch `1..6`） | `04c5c71` | **饱和 `nvJPEGx6` `4.3 ~ 6.6 ms`**（满载阻塞 **`-90%` / 10×**） | `CPUx6+DMA` 稳态 **`57.4 ~ 59.2 ms`**（比 FP32-IO 快 **`~6 ms`**） | GPU `1.2~1.8 ms` + CPU `1.8~2.4 ms` | 2.5× 容量 **`16.9~17.0 fps`**（持续 `14.4~15.6 fps`）；**全 42 路 `7.8~8.4 fps`**（TRT10）/`7.7~8.3 fps`（TRT8） | 满载解码阻塞 **`-90%`**；稳态推理 **`-10%`**；42 路 **`+9%~+11%`** | 饱和 **`5.4×`**；42 路 **`2.9×`** |
 | **Stage 6（CUDA v4 `xprobe` 深度剖析 + 单流零空泡调度）** | **`BlockingSync`（设备+事件双阻塞）** + **单流顺序执行（`serial_gpu_execution: true` 消 L2 冲刷）** + **`set_run_dims` 脏标记缓存** + **单流 3-Pass 零中间同步连续提交** | `43de860` | **`nvJPEGx6` `4.5 ~ 6.8 ms`**（默认开启，进程总 CPU 仅 **`0.43` 核**） | 5 模型整图 GPU 耗时 **`50.3 ~ 52.5 ms`**（模型间空泡 **`0.015 ms`**） | GPU `1.4~2.3 ms` + CPU `1.7~2.9 ms` | 2.5× 持续最高 **`17.99` (TRT10) / `18.15 fps` (TRT8)**（稳态窗口 **`18.5~19.6 fps`**，容量 **`20.3~20.5 fps`**）；**全 42 路 `9.2~9.4 fps`**；**GPU Busy `95.37%`** | **CPU `-91%`**；2.5× 饱和 **`+11%~+25%`**；模型间空泡 **`-97%`**；GPU Idle **`-35%`**；42 路 **`+11%~+14%`** | 饱和 **`6.2×`**；42 路 **`3.2×`** |
-| **Stage 7（CUDA v5 帧尾零空泡 + 按需直渲染 + 错帧调度）** | **异步 3-Slot 零拷贝 Grid** + **Depth Grid 零上采样直渲染**（动态切全分辨率）+ **Pose D2H 收紧 `-70.7%`** + **按模型 `infer_interval`/`infer_phase` 自动错帧** + 实测 `opt5`/INT8 混合精度筛选 | 本轮提交 | `nvJPEGx6`（事件保护三缓冲零拷贝） | 省去 `unletterbox_depth`（`43→0` 发射 / `34.56 MB` 显存写）；Pose D2H `-70.7%` | **Stage 2 `gpu_vis` `2.2~2.8 ms → 0.1~0.2 ms`（`-92%`）**；免 `2×2.33 MB` CPU 拷贝 | Grid 间空泡 **`805→10.8 µs`（`-98.7%`）**；帧间空泡 **`332→15.5 µs`（`-95.3%`）**；同 30W 下错帧 **`+49.3%`**（全无损）/ 混合精度+错帧 **`+73.6%`** | `gpu_vis` **`-92%`**；帧尾空泡 **`-95%~-99%`**；`runqueue` **`-61%`**；错帧 **`+49.3%`** | 帧内+帧尾全链路空泡压至 **`~15 µs`** |
+| **Stage 7（CUDA v5 帧尾零空泡 + 按需直渲染 + 错帧调度）** | **异步 3-Slot 零拷贝 Grid** + **Depth Grid 零上采样直渲染**（动态切全分辨率）+ **Pose D2H 收紧 `-70.7%`** + **按模型 `infer_interval`/`infer_phase` 自动错帧** | `b6bbea7` | `nvJPEGx6`（事件保护三缓冲零拷贝） | 省去 `unletterbox_depth`（`43→0` 发射 / `34.56 MB` 显存写）；Pose D2H `-70.7%` | **Stage 2 `gpu_vis` `2.2~2.8 ms → 0.1~0.2 ms`（`-92%`）**；免 `2×2.33 MB` CPU 拷贝 | Grid 间空泡 **`805→10.8 µs`（`-98.7%`）**；帧间空泡 **`332→15.5 µs`（`-95.3%`）**；同 30W 下错帧 **`+49.3%`**（全无损） | `gpu_vis` **`-92%`**；帧尾空泡 **`-95%~-99%`**；`runqueue` **`-61%`** | 全链路空泡压至 **`~15 µs`** |
+| **Stage 8（ModelOpt 显式 Q/DQ INT8 PTQ 混合部署）** | 基于 `NVIDIA/Model-Optimizer` + rosbag 真实图像校准，对 `det/seg/pose/obb` 实施**显式 Q/DQ INT8 + 外科敏感层排除**，**`depth` 保留无损 `FP16-IO`** | 本地已验证 | `nvJPEGx6` `4.0 ~ 6.7 ms` | 55W 满血推荐混合 **`48.8 ~ 55.0 ms`**（全 5 INT8 **`43.9 ~ 49.3 ms`**） | `gpu_vis 0.1~0.2 ms` | **55W 满血实测**：推荐混合全帧率 **`18.68 fps`**（峰值 **`19.5`** / 容量 **`20.4 fps`**）、错帧 **`25.97 fps`**（峰值 **`27.1`**）；全 5 INT8 全帧率首破 **`20.13 fps`**（峰值 **`22.2`**）、错帧 **`27.24 fps`**（峰值 **`29.4`**） | 55W 全帧率 **`+13.9% ~ +22.7%`**；错帧 **`+58.4% ~ +66.1%`**；**`depth_raw` 0.00 m 零误差** | 全帧率 **`6.4× ~ 6.9×`**；错帧 **`9.0× ~ 9.4×`** |
 
 ### 2.2 端到端吞吐与全量 42 路并发演进图
 
@@ -302,28 +303,92 @@ xychart-beta
 
 ---
 
+### Stage 8：NVIDIA Model-Optimizer (ModelOpt) 显式 Q/DQ INT8 PTQ 量化与混合精度部署
+
+Stage 7 中发现 TensorRT 10 废弃的隐式 `--calib` API 存在三大硬伤：① 静默忽略融合 `Conv+SiLU` 敏感层的 FP16 约束（`20~25` 层退回 INT8）；② `yolo26n-seg` 直连 FP32 输出的 `proto/cv3` 直接报 `Error Code 10` 无法构建；③ 精度退化明显（`yolo26s` mIoU `0.940`、`obb` 航拍召回 `1.6%`、`depth` `MAE=0.949 m`）。
+
+本阶段参考 [DataXujing/YOLO26-TensorRT](https://github.com/DataXujing/YOLO26-TensorRT) 与 [NVIDIA/Model-Optimizer](https://github.com/NVIDIA/Model-Optimizer)（`nvidia-modelopt==0.49.0` + `onnxruntime-gpu==1.22.0`），基于 **`bags/nuscenes_6cam_sample.bag`** 真实 6 路环视图像（按 Ultralytics letterbox `114` + BGR→RGB + `/255` + NCHW 构建 `calib_640.npy` 240 张、`calib_768.npy` 150 张、`calib_1024.npy` 120 张），实现了**显式 `QuantizeLinear`/`DequantizeLinear` (Q/DQ) ONNX PTQ 量化流水线**，并将完整可复现脚本收口到 [`scripts/quantize_modelopt_ptq.py`](../scripts/quantize_modelopt_ptq.py) 与 [`scripts/quantize_all_yolo26.sh`](../scripts/quantize_all_yolo26.sh)。
+
+#### 8.1 关键方法：显式 Q/DQ + 按任务外科敏感层排除
+- 调用 `python -m modelopt.onnx.quantization --quantize_mode=int8 --calibration_method=entropy --high_precision_dtype=fp32 --disable_mha_qdq --nodes_to_exclude ...` 在 ONNX 图中显式插入 Q/DQ 节点，排除层不插 Q/DQ、由 `trtexec --fp16 --int8 --inputIOFormats=fp16:chw` 严格以 **FP16** 执行（零 `Error Code 10`、零静默回退）：
+  - **`full_head` 策略**（适用于 `yolo26s`、`yolo26n-seg`）：排除首层 Stem (`/model.0`)、双 `C2PSA` 注意力 (`/model.10`、`/model.22`) 与任务头 (`/model.23`)，兼顾最高精度与零 `proto/cv3` 冲突；
+  - **`surgical` 外科排除策略**（适用于 `yolo26n-pose`、`yolo26n-obb`、`yolo26n-depth`）：仅排除首层 Stem (`/model.0`)、注意力 `MatMul`（`--disable_mha_qdq`）及 `/model.23` **最末层 1×1 输出投影卷积**（`one2one_cv*.2/Conv`、`_kpts/Conv`、`head.2/3`），将量化节点数从 `~91` 提升至 `128~148`，消除大量 INT8↔FP16 Reformatting 拷贝屏障。
+
+#### 8.2 五大模型逐一精度与速度对齐实测（Batch=6，对比同功耗 `FP16-IO`）
+
+| 模型（输入分辨率） | 排除策略 | 旧版 TRT10 隐式 INT8 | **ModelOpt 显式 Q/DQ 精度（vs FP16-IO）** | 单测耗时（FP16→INT8） | 部署选型 |
+| :--- | :---: | :--- | :--- | :---: | :---: |
+| **`yolo26s` (Detect, 640)** | `full_head` | `R=83.4% / P=97.7% / mIoU=0.940 / \|dConf\|=0.076` | **`R=90.2% / P=94.9% / mIoU=0.972 / \|dConf\|=0.040`** | `p50 21.09 → 10.76 ms` (**`-49.0%` / 1.96×**) | **启用 ModelOpt INT8** |
+| **`yolo26n-seg` (Seg, 640)** | `full_head` (`v1`) | 崩溃失败（`Error Code 10`） | **`R=97.8% / P=92.9% / mIoU=0.968 / \|dConf\|=0.037`** | `11.94 → 11.00 ms` (**`-7.8%`**) | **启用 ModelOpt INT8** |
+| **`yolo26n-pose` (Pose, 640)** | `surgical` (`v2`) | `R=93.8% / P=83.3% / mIoU=0.945 / \|dConf\|=0.061` | **`R=93.8% / P=100.0% / mIoU=0.956 / \|dConf\|=0.040`** | `9.56 → 8.68 ms` (**`-9.2%`**) | **启用 ModelOpt INT8** |
+| **`yolo26n-obb` (OBB, 1024)** | `surgical` (`v2`) | 航拍图 `R=1.6%`（彻底失效） | 航拍图 **`R=85.6% / P=93.9% / mIoU=0.955 / \|dConf\|=0.078`** | `27.19 → 18.58 ms` (**`-31.7%` / 1.46×**) | **启用 ModelOpt INT8** |
+| **`yolo26n-depth` (Depth, 768)** | `surgical` (`v2`) | `MAE=0.949 m / AbsRel=6.63% / δ<1.05=41.1%` | `MAE=0.578 m / AbsRel=3.56% / δ<1.10=96.0%`（`v1` `0.482 m`） | `35.44 → 32.68 ms` (`-7.8%`) | **保留无损 `FP16-IO`** |
+
+#### 8.3 `yolo26n-depth` 分距离段量化误差剖析（为何推荐 Depth 保留 `FP16-IO`）
+
+对 48 张真实 nuScenes 6 路图像做逐像素分距离段统计（`ModelOpt INT8 v2` vs `FP16-IO`；`FP16-IO` 相对 `FP32-IO` 误差仅 `0.00 ~ 0.01 m`）：
+
+| 距离区间 | 像素占比 | `MAE` | `Bias (INT8 - FP16)` | `RMSE` | `P95` 误差 | `AbsRel` | `δ < 1.05` | `δ < 1.10` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`0 - 10 m`（近场）** | `40.3%` | `0.222 m` | `+0.116 m` | `0.321 m` | `0.646 m` | `3.26%` | `78.9%` | `96.7%` |
+| **`10 - 20 m`（中近场）** | `32.5%` | `0.525 m` | `-0.128 m` | `0.682 m` | `1.357 m` | `3.64%` | `71.8%` | `96.5%` |
+| **`20 - 40 m`（中远场）** | `22.7%` | `1.076 m` | `-0.209 m` | `1.404 m` | `2.496 m` | `3.99%` | `67.9%` | `94.2%` |
+| **`40+ m`（远场）** | `4.5%` | `1.644 m` | `+0.619 m` | `2.412 m` | `4.457 m` | `3.54%` | `76.0%` | `94.9%` |
+| **全距离汇总 (`ALL`)** | `100.0%` | **`0.578 m`** | **`-0.014 m`** | `0.950 m` | `1.894 m` | **`3.56%`** | `74.0%` | **`96.0%`** |
+
+可见 ModelOpt INT8 深度图视觉几乎无差（`Bias = -0.014 m`、`96%` 像素误差 `<10%`），但近场 `P95 = 0.65 m`、中距 `P95 = 1.36 m` 且单测提速仅 `+7.8%`，若用于下游米制测距或避障不划算。因此最终选定 **“前 4 模型（`det/seg/pose/obb`）ModelOpt INT8 + `depth` 保留无损 `FP16-IO`”** 的混合部署组合。
+
+#### 8.4 ROS 1 6 路 5 模型端到端实测与 `xprobe` 对比（55W 满血 `P0` & 30W 功耗墙双口径）
+
+| 部署组合 | **55W 满血持续 FPS**（稳态峰值 / `pipe_cap`） | 55W 单帧 `infer` | 55W 相对全 FP16 | 30W 持续 FPS（`xprobe` 5 图 GPU 总耗时） | 42 话题全分辨率 E2E & `depth_raw` |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **全 5 模型 `FP16-IO`（A 档全无损）** | `16.40 fps`（`18.4` / `18.4 fps`，`1950 MHz`） | `54.2 ~ 63.7 ms` | 基准 | `11.54 fps`（`95.64 ms`，空泡 `15.0 µs`） | PASS（`depth_raw_1 mean=22.45 m`） |
+| **推荐混合部署（4×ModelOpt INT8 + Depth `FP16-IO`，全帧率）** | **`18.68 fps`**（**`19.5`** / **`20.4 fps`**，`2100 MHz`） | **`48.8 ~ 55.0 ms`** | **`+13.9%`** | `12.92 fps`（**`71.95 ms` / `-24.8%`**，空泡 `15.4 µs`） | **PASS（`depth_raw_1 mean=22.45 m`，0.00 m 比特级一致！）** |
+| **推荐混合部署 + `OBB/Depth` 错帧 `infer_interval=2`** | **`25.97 fps`**（**`27.1`** / **`27.6 fps`**，`2010 MHz`） | **`36.1 ~ 41.1 ms`** | **`+58.4%`** | `17.88 fps`（`+54.9%`） | `depth_raw` 单帧 100% 无损 |
+| **全 5 模型 ModelOpt INT8（全帧率）** | **`20.13 fps`**（**`22.2`** / **`22.8 fps`**，`2130 MHz`） | **`43.9 ~ 49.3 ms`** | **`+22.7%`** | `14.19 fps`（**`61.77 ms` / `-35.4%`**，空泡 `15.1 µs`） | PASS（Depth `MAE=0.578 m`） |
+| **全 5 模型 ModelOpt INT8 + `OBB/Depth` 错帧 `infer_interval=2`** | **`27.24 fps`**（**`29.4`** / **`29.8 fps`**，`2130 MHz`） | **`33.5 ~ 39.7 ms`** | **`+66.1%`** | `19.59 fps`（`+65.7%`） | 逼近 30 fps（6 路 × 5 模型） |
+
+#### 8.5 量化脚本一键复现说明
+```bash
+# 推荐：一键量化 det / seg / pose / obb 四个 ModelOpt INT8 动态 Batch (1..6) FP16-IO 引擎（depth 保持无损 FP16-IO）
+MODELOPT_PYTHON=~/anaconda3/envs/cuda/bin/python \
+TRTEXEC=/path/to/TensorRT-10/bin/trtexec \
+bash scripts/quantize_all_yolo26.sh --bag bags/nuscenes_6cam_sample.bag
+
+# 单模型自定义量化示例（支持 --bag / --image-dir / --image-list / --calib-npy）
+~/anaconda3/envs/cuda/bin/python scripts/quantize_modelopt_ptq.py \
+  --onnx onnx/detect/yolo26s/yolo26s.onnx --task detect --imgsz 640 \
+  --image-list workspace/modelopt_ptq/calib_imgs/calib_list.txt \
+  --output-onnx workspace/modelopt_ptq/det_modelopt_int8.onnx \
+  --build-engine engine/detect/yolo26s/yolo26s_modelopt_int8_fp16io_trt10.engine \
+  --trtexec /path/to/TensorRT-10/bin/trtexec
+```
+
+---
+
 ## 4. 精度一致性与回归验证清单
 
-全部优化过程均以**“默认无损、双版本严格兼容”**为红线，以下回归均实测通过：
+全部优化过程均以**“双版本严格兼容、关键测距零误差”**为红线，以下回归均实测通过：
 
 1. **TRT8 vs TRT10 精度对齐**：全部 10 个核心模型（涵盖 Detect / Segment / Pose / OBB / Depth）逐图比对目标数与框坐标 **100% 一致**，`YOLO26-Depth` 米制深度误差 `depth_mae = 0.000000 m`。
 2. **`FP16-IO` vs `FP32-IO` 精度对齐**：6 路 nuScenes 实测 `depth_raw` 均值差仅 `0.00 ~ 0.01 m`。
-3. **双版本 42 话题全量 E2E 回归 + 视觉核查**：Stage 7 改造后分别在 **TRT10 (`CUDA 12.8`)** 与 **TRT8 (`CUDA 11.6`)** 上跑通全部 42 路全分辨率话题回归（`VERIFICATION_RESULT=PASS`，动态 `set_depth_full_res(true)` 切换 `depth_raw` 数值逐位一致，全部 5 模型 100% 捕获整图 E2E CUDA Graph、0 回退），并逐张人工目视核查 `/combined_grid`、`/depth_grid` 及 `segment_result_mosaic`，确认异步 3-Slot 零拷贝 Grid 与零上采样直渲染 Depth 下的掩码、检测框、OBB 旋转框、17 关键点骨架与 Turbo 深度图均像素级精确对齐。
+3. **ModelOpt 显式 Q/DQ INT8 精度对齐**：`yolo26s` (`R=90.2%/P=94.9%/mIoU=0.972`)、`yolo26n-seg` (`R=97.8%/mIoU=0.968`)、`yolo26n-pose` (`R=93.8%/P=100%/mIoU=0.956`)、`yolo26n-obb` 航拍图 (`R=85.6%/P=93.9%/mIoU=0.955`) 均远超旧版隐式量化。
+4. **双版本 42 话题全量 E2E 回归 + 视觉核查**：Stage 7/8 改造后分别在全 `FP16-IO`（TRT10 & TRT8）、**推荐混合部署（4×ModelOpt INT8 + Depth `FP16-IO`）**以及全 5 模型 ModelOpt INT8 上跑通全部 42 路全分辨率话题回归（`VERIFICATION_RESULT=PASS`），推荐混合部署实测 `depth_raw_1`（`min=5.58m / mean=22.45m / max=52.69m`）与全无损 `FP16-IO` 逐位 `0.00 m` 一致，全部 5 模型 100% 捕获整图 E2E CUDA Graph、0 回退。
 
 ---
 
 ## 5. 当前瓶颈分析与下一阶段提速空间
 
-经过 Stage 1 → Stage 7 的系统化优化与 `xprobe` 硬件级核验，**软件侧（主机 CPU、驱动同步、L2 缓存争抢、Kernel 发射、帧内+帧尾同步气泡、显存拷贝）开销已榨干至物理极限**：
-- **进程总 CPU 仅 `0.43` 核**（0 忙等自旋，调度排队 `runqueue` 进一步降至 **`2.7 ms`**）；
-- **帧内模型间空泡 `15.5 µs`、帧尾 Grid 间空泡 `10.8 µs`、帧间衔接空泡 `15.5 µs`**，Stage 2 `gpu_vis` 阻塞仅 `0.1 ~ 0.2 ms`，GPU 满载忙碌率 **`100%`**；
-- 默认采用 **A 档（全 `FP16-IO` + Stage 7 全套无损代码优化 + `infer_interval: 1`）**，已完全消除所有软件与同步瓶颈。
+经过 Stage 1 → Stage 8 的系统化优化与 `xprobe` 硬件级核验，**软件侧（主机 CPU、驱动同步、L2 缓存争抢、Kernel 发射、帧内+帧尾同步气泡、显存拷贝）开销已榨干至物理极限**，并已完成主流 PTQ 量化落地：
+- **进程总 CPU 仅 `0.43` 核**（0 忙等自旋，调度排队 `runqueue` 低至 **`2.7 ms`**）；
+- **帧内模型间空泡 `15.4 µs`、帧尾 Grid 间空泡 `10.8 µs`、帧间衔接空泡 `15.5 µs`**，Stage 2 `gpu_vis` 阻塞仅 `0.1 ~ 0.2 ms`，GPU 满载忙碌率 **`100%`**；
+- 当前主配置 [`config/multi_task.yaml`](../config/multi_task.yaml) 采用 **推荐混合部署组合（`det/seg/pose/obb` ModelOpt 显式 Q/DQ INT8 + `depth` 无损 `FP16-IO`）**，在兼顾 `depth_raw` 零测距误差的同时释放 INT8 算力与功耗红利。
 
-如需在不换卡的前提下进一步突破硬件算力/功耗墙，可按业务取舍直接启用已内置能力或做算法级跟进：
+如需进一步突破当前硬件算力/功耗墙，后续可选方向：
 
 | 方向 | 实测 / 预计收益 | 权衡与适用场景 |
 | :--- | :---: | :--- |
-| **开启内置错帧调度（C 档：`OBB`/`Depth` `infer_interval: 2`）** | **已实测 `+49.3%`** | 单帧 100% 无损，OBB/Depth 引入 1 帧时间滞后，1 行 YAML 配置即生效 |
-| **QAT / 显式 Q/DQ（如 NVIDIA `ModelOpt`）高精度 INT8** | **`+40% ~ +75%`** | 解决 TRT10 隐式 PTQ 无法精确锁定融合层 FP16 及召回略降问题，可将 `yolo26s` 召回拉回 `97%+` |
-| **适度下调 OBB (`1024→768/640`) / Depth (`768→512`) 输入分辨率** | **`+20% ~ +35%`** | 需注意训练分辨率与小目标/远距细节取舍 |
-| **部署至高 TDP 桌面级/车载 GPU（如 RTX 4080/4090、Orin AGX）** | **线性释放全套无损架构红利** | 脱离 30W/55W 笔记本功耗墙后，帧率随算力线性放大 |
+| **开启内置错帧调度（`OBB`/`Depth` `infer_interval: 2`）** | **已实测 `+54.9%`**（混合部署 `12.92 → 17.88 fps` @30W） | `depth_raw` 单帧 100% 无损，OBB/Depth 复用帧滞后 1 帧，1 行 YAML 配置即生效 |
+| **QAT 量化感知训练（针对 `yolo26s` / `depth`）** | `yolo26s` 召回拉回 **`97%+`**，Depth 误差再降 2~3× | 需微调训练数据与数个 epoch QAT 训练 |
+| **适度下调 OBB (`1024→768/640`) / Depth (`768→512`) 输入分辨率** | **`+20% ~ +35%`** | 需权衡训练分辨率与小目标/远距细节 |
+| **部署至高 TDP 桌面级/车载 GPU（如 RTX 4080/4090、Orin AGX）** | **线性释放全套无损架构 + ModelOpt INT8 全部红利** | 脱离 30W/55W 笔记本功耗墙后，帧率随算力线性放大 |

@@ -45,7 +45,10 @@
 
 ```text
 ├── docs/
-│   └── PERFORMANCE.md # 完整性能优化历程与每一步量化提升报告（Stage 0 → Stage 7，含 xprobe 与引擎实证）
+│   └── PERFORMANCE.md          # 完整性能优化历程与每一步量化提升报告（Stage 0 → Stage 8，含 xprobe 与 ModelOpt PTQ 实证）
+├── scripts/
+│   ├── quantize_modelopt_ptq.py # NVIDIA ModelOpt 显式 Q/DQ INT8 PTQ 单模型量化与 TRT10 序列化工具（支持 rosbag/目录校准）
+│   └── quantize_all_yolo26.sh   # 一键批量量化推荐组合（det/seg/pose/obb ModelOpt INT8，depth 保持无损 FP16-IO）
 └── src/
     ├── infer.hpp      # TensorRT 8/10 统一推理接口（含 forward_direct）、Memory<T> 增长缓存、Timer 与 CUDA Graph 控制
     ├── infer.cu       # TensorRT 8/10 实现 + set_run_dims/run_dims 脏标记缓存 + Plan-A CUDA Graph 捕获/回放
@@ -160,7 +163,7 @@ auto grid_ren = yolo::create_gpu_grid_renderer();
 
 ## 实机性能测试
 
-> 完整 **8 阶段优化历程（Stage 0 → Stage 7）**、每一步量化提速幅度、`xprobe` 硬件级剖析证据、`optLevel=5`/INT8 校准实证及功耗墙分析请参阅 **[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md)**。
+> 完整 **9 阶段优化历程（Stage 0 → Stage 8）**、每一步量化提速幅度、`xprobe` 硬件级剖析证据、**NVIDIA ModelOpt 显式 Q/DQ INT8 PTQ 实证（含 Depth 分距离段误差）**及功耗墙分析请参阅 **[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md)**。
 
 测试硬件：**NVIDIA GeForce RTX 4060 Laptop GPU（55W TDP 功耗墙，Ada `sm_89`）**；所有引擎均为 **动态 Batch (`1..6`) FP16**；CUDA Event 分阶段计时，全部 10 个核心模型（含五大任务）在 TRT 8.6.1.6 与 TRT 10.10.0.31 上均达到 **100% 比特级一致**（`depth_mae = 0.000000 m`），启用 `FP16-IO` 后对比 `FP32-IO` 深度均值误差仅 **`0.00 ~ 0.01 m`**。
 
@@ -196,5 +199,6 @@ auto grid_ren = yolo::create_gpu_grid_renderer();
 | **CUDA v4 饱和压测（`BlockingSync` + 单流去 L2 冲刷 + `set_run_dims` 缓存 + 3-Pass 零中间同步）** | **`nvJPEGx6` `4.5 ~ 6.8 ms`**（CPU 仅 **`0.43` 核**） | **`50.3 ~ 52.5 ms`**（模型间空泡 **`0.015 ms`**） | GPU `1.4 ~ 2.3 ms` + CPU `1.7 ~ 2.9 ms` | TRT10 最高 **`17.99 fps`** / TRT8 最高 **`18.15 fps`**（稳态 **`18.5 ~ 19.6 fps`**，容量 **`20.3 ~ 20.5 fps`**，GPU Busy **`95.37%`**） |
 | **CUDA v4 全量 42 路全尺寸 ROS 话题并发（1× bag，`nvJPEGx6` + 单流零空泡）** | `nvJPEGx6` | 5 模型整图 E2E Graph | 全 42 路含 6 路 `32FC1` 深度 | **TRT10 `9.2 ~ 9.3 fps`**（`depth_raw 8.9 fps`）；**TRT8 `9.2 ~ 9.4 fps`**（`depth_raw 8.1 fps`），较 v3 再提 **`+11% ~ +14%`** |
 | **CUDA v5 帧尾零空泡 + 按需直渲染 + 自动错帧（Stage 7，全套 TRT10/TRT8 验证通过）** | `nvJPEGx6`（事件保护零拷贝） | 省去 `unletterbox_depth`（`43→0` 发射）；Pose D2H `-70.7%` | **Stage 2 `gpu_vis` `0.1 ~ 0.2 ms`（`-92%`）**；免 `2×2.33 MB` CPU 拷贝 | Grid 间空泡 **`805 → 10.8 µs`（`-98.7%`）**、帧间空泡 **`332 → 15.5 µs`（`-95.3%`）**；可选 `OBB/Depth` `infer_interval=2` 无损错帧再提 **`+49.3%`** |
+| **ModelOpt 显式 Q/DQ INT8 混合部署（Stage 8：`det/seg/pose/obb` INT8 + `depth` 无损 `FP16-IO`，55W 满血）** | `nvJPEGx6` `5.1 ~ 6.7 ms` | **`48.8 ~ 55.0 ms`**（全 5 INT8 **`43.9 ~ 49.3 ms`**） | `gpu_vis 0.1 ~ 0.2 ms` | 55W 持续 **`18.68 fps`**（峰值 **`19.5`** / 容量 **`20.4 fps`**，错帧 **`25.97 fps`**）；全 5 INT8 首破 **`20.13 fps`**（错帧 **`27.24 fps`** / 峰值 **`29.4`**）；**`depth_raw` 0.00 m 零误差** |
 
-> **功耗墙与默认配置说明**：经过 Stage 6 → Stage 7，软件侧（CPU、驱动同步、L2 缓存争抢、帧内与帧尾同步空泡、显存拷贝）已压至极限（进程总 CPU `0.43` 核、帧内/帧尾空泡 `10.8 ~ 15.5 µs`、Stage 2 `gpu_vis` `0.1 ~ 0.2 ms`）。默认采用 **A 档（全 `FP16-IO` + 全帧率 `infer_interval: 1` + Stage 7 全套无损优化）**；如需在不换卡前提下进一步提升吞吐，可在 YAML 中为 `obb`/`depth` 设置 `infer_interval: 2`（C 档无损错帧 **`+49.3%`**），或参考 [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) 中的 INT8 混合精度实测结论与高 TDP GPU 部署建议。
+> **当前推荐混合部署说明**：主配置 [`config/multi_task.yaml`](config/multi_task.yaml) 已切换为 **“前 4 模型（`det/seg/pose/obb`）NVIDIA ModelOpt 显式 Q/DQ INT8 + `depth` 保留无损 `FP16-IO`”**（可通过 [`scripts/quantize_all_yolo26.sh`](scripts/quantize_all_yolo26.sh) 基于任意 `.bag` 图像一键复现）；55W 满血全帧率持续 **`18.68 fps`**（容量 **`20.4 fps`**），在 YAML 中为 `obb`/`depth` 设 `infer_interval: 2` 可直接跃升至 **`25.97 fps`**（峰值 **`27.1 fps`**，且 `depth_raw` 单帧仍 100% 无损）。
